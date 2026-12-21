@@ -12,11 +12,12 @@ client ──► Envoy ───────────────────
             4 sse_to_metadata   usage.total_tokens from the last SSE event
             5 ratelimit ────────► envoyproxy/ratelimit ──► Redis
                                     limits arrive as limit overrides     (counters)
+            └───────── one container ─────────┘
 ```
 
 **The split:**
 - **gateway-service** decides *who* the caller is, *which* bucket they count against, and *what* their limits are.
-- **envoyproxy/ratelimit** only counts and compares. Its config declares the domain and no descriptors.
+- **envoyproxy/ratelimit** only counts and compares. Its config declares the domain and no descriptors. It runs in the Envoy container (see [Envoy container](#envoy-container)).
 
 ## Concepts
 
@@ -71,7 +72,7 @@ ext_authz returns, besides the identity, one entry per configured limit. A **slo
 
 How the rules and the server handle this:
 - **Unconfigured slots are skipped.** A slot that isn't configured has no `rl_slot.<slot>` value, so Envoy doesn't generate that descriptor. A client app with only a token limit gets no request counter.
-- **Overrides work without server config.** The rate limit server applies the override even though `ratelimit/config/llm.yaml` has no descriptors; only the domain must exist.
+- **Overrides work without server config.** The rate limit server applies the override even though `envoy/ratelimit/llm.yaml` has no descriptors; only the domain must exist.
 - **Calendar months need a server setting.** The server only treats `MONTH` as a calendar month with `USE_CALENDAR_MONTH_RATE_LIMIT=true`. Without it, `MONTH` is a rolling 30-day window aligned to the Unix epoch, which doesn't match calendar months.
 - **Counter keys.** The Redis key is built from the descriptor entries and the start of the month, e.g. `llm_bucket_<id>_model_gpt-4o_limit_tokens_month_1796083200` (2026-12-01). It expires when the month ends. It doesn't include the limit value, so changing a limit mid-month keeps the current count.
 
@@ -114,12 +115,23 @@ All settings come from `GATEWAY_*` environment variables. [`gateway-service/.env
 
 Other places to configure:
 - **Your authorization server:** set `issuer`, `audiences` and `remote_jwks` in `envoy.yaml`.
-- **The rate limit server:** set its Redis settings in `docker-compose.yaml`. See the `envoyproxy/ratelimit` README for clustering, TLS and statsd.
+- **The rate limit server:** set `REDIS_URL` and other `envoyproxy/ratelimit` settings as environment variables on the Envoy container. Its fixed settings are in `envoy/Dockerfile`. See the `envoyproxy/ratelimit` README for Redis clustering, TLS and statsd.
+
+### Envoy container
+
+Envoy and the rate limit server run in one container, built by [`envoy/Dockerfile`](envoy/Dockerfile): the `envoyproxy/envoy` image plus the statically linked `/bin/ratelimit` binary copied from `envoyproxy/ratelimit`.
+
+- **Network:** the rate limit server listens on 127.0.0.1 only (gRPC 8081, HTTP 8080, debug 6070), so only this Envoy can reach it. Envoy's `ratelimit` cluster points at `127.0.0.1:8081`.
+- **Processes:** [`envoy/start.sh`](envoy/start.sh) starts both as the `envoy` user. If either one exits, it stops the other and the container exits with a non-zero code, so your orchestrator restarts the pair. `docker stop` stops both and exits 0.
+- **Configuration:** `envoy.yaml` is mounted at `/etc/envoy/envoy.yaml`, as before. The rate limit server is configured with environment variables on the container: `REDIS_URL` (required) and `LOG_LEVEL` in `docker-compose.yaml`; the fixed ones (calendar months, loopback ports, runtime path) in the Dockerfile. Its domain file `envoy/ratelimit/llm.yaml` is built into the image.
+- **Versions:** build arguments `ENVOY_IMAGE` and `RATELIMIT_IMAGE` pick the two source images; pin both in production.
+- **Scaling:** each Envoy replica gets its own rate limit server, and they all share the counters in Redis, so limits stay global across replicas.
 
 ## Files
 
 - `envoy/envoy.yaml`: filters, routes and the three rate limit rules.
-- `ratelimit/config/llm.yaml`: rate limit server domain (no descriptors).
+- `envoy/Dockerfile`, `envoy/start.sh`: the Envoy image with the rate limit server added.
+- `envoy/ratelimit/llm.yaml`: rate limit server domain (no descriptors), built into the image.
 - `gateway-service/migrations/001_schema.sql`: configuration tables.
 - `gateway-service/internal/authz`: ext_authz (JWT claims or API key → bucket, model check, limit metadata).
 - `gateway-service/internal/apikeys`: API key endpoints.
@@ -145,7 +157,7 @@ docker compose -p llmgw down -v
 - **One request can overshoot the token budget.** The charge is sent after the stream, so the budget is enforced from the next request. Concurrent streams can all pass the check before any is charged.
 - **A client that disconnects mid-stream is not charged tokens.**
 - **Only `text/event-stream` responses are charged tokens.** Non-streaming responses are not.
-- **The rate limit server needs a recent build.** Per-descriptor `hits_addend` (which the check and the charge rely on) was added in December 2024. Pin a commit tag of `envoyproxy/ratelimit` instead of `master`.
+- **The rate limit server needs a recent build.** Per-descriptor `hits_addend` (which the check and the charge rely on) was added in December 2024. Pin a commit tag of `envoyproxy/ratelimit` instead of `master` (build argument `RATELIMIT_IMAGE` in `envoy/Dockerfile`).
 - **The gateway's HTTP port must only be reachable from Envoy.** The API key endpoints trust the `x-gw-*` headers that ext_authz sets.
 - **The request body is buffered** for `json_to_metadata`, to read the model. Responses still stream.
 - **Budgets reset in full on the 1st.** A bucket can use its whole budget on the last day of a month and again on the 1st. There is no carry-over of unused budget.

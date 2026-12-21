@@ -198,8 +198,9 @@ static_resources:
       - lb_endpoints:
         - endpoint: { address: { socket_address: { address: gateway, port_value: 9001 } } }
 
+  # The rate limit server runs in the same container (see Dockerfile / start.sh).
   - name: ratelimit
-    type: STRICT_DNS
+    type: STATIC
     connect_timeout: 1s
     typed_extension_protocol_options:
       envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
@@ -209,7 +210,7 @@ static_resources:
       cluster_name: ratelimit
       endpoints:
       - lb_endpoints:
-        - endpoint: { address: { socket_address: { address: ratelimit, port_value: 8081 } } }
+        - endpoint: { address: { socket_address: { address: 127.0.0.1, port_value: 8081 } } }
 
   - name: gateway_http
     type: STRICT_DNS

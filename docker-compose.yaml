@@ -28,25 +28,6 @@ services:
   redis:
     image: redis:7-alpine
 
-  # Stock Envoy rate limit server: counts in Redis, limits come from Envoy as overrides.
-  ratelimit:
-    image: envoyproxy/ratelimit:master # pin a commit tag (e.g. envoyproxy/ratelimit:<sha>) in production
-    command: /bin/ratelimit
-    environment:
-      LOG_LEVEL: warn
-      USE_STATSD: "false"
-      REDIS_SOCKET_TYPE: tcp
-      REDIS_URL: redis:6379
-      RUNTIME_ROOT: /data
-      RUNTIME_SUBDIRECTORY: ratelimit
-      RUNTIME_WATCH_ROOT: "false"
-      # MONTH = calendar month (resets on the 1st, 00:00 UTC). Without it MONTH is a
-      # rolling 30-day window aligned to the Unix epoch.
-      USE_CALENDAR_MONTH_RATE_LIMIT: "true"
-    volumes:
-      - ./ratelimit/config:/data/ratelimit/config:ro
-    depends_on: [redis]
-
   fake-idp:
     image: llm-gateway:dev
     pull_policy: never
@@ -60,11 +41,18 @@ services:
     entrypoint: ["/usr/local/bin/fake-llm"]
     depends_on: [gateway]
 
+  # Envoy plus the stock Envoy rate limit server (envoyproxy/ratelimit), which counts
+  # in Redis and gets its limits from Envoy as overrides. See envoy/Dockerfile.
   envoy:
-    image: envoyproxy/envoy:dev
+    image: llm-envoy:dev
+    build: ./envoy
+    pull_policy: build
+    environment:
+      REDIS_URL: redis:6379            # rate limit server; other settings: envoy/Dockerfile
+      LOG_LEVEL: warn                  # rate limit server
     volumes:
       - ./envoy/envoy.yaml:/etc/envoy/envoy.yaml:ro
     ports:
       - "10000:10000"
       - "9901:9901"
-    depends_on: [gateway, ratelimit, fake-idp, fake-llm]
+    depends_on: [gateway, redis, fake-idp, fake-llm]
