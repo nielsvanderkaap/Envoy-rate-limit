@@ -7,15 +7,31 @@ meta {
 post {
   url: {{gatewayUrl}}/v1/chat/completions
   body: json
-  auth: bearer
+  auth: oauth2
 }
 
 headers {
   x-fake-tokens: 50
 }
 
-auth:bearer {
-  token: {{accessToken}}
+auth:oauth2 {
+  grant_type: authorization_code
+  callback_url: 
+  authorization_url: {{authenticationEndpoint}}
+  access_token_url: {{tokenEndpoint}}
+  refresh_token_url: 
+  client_id: {{clientId}}
+  client_secret: {{clientSecret}}
+  scope: api://a9c9d864-8c77-47bb-af3f-425e8a6f9767/Gateway.Access openid profile email
+  state: 
+  pkce: true
+  credentials_placement: body
+  credentials_id: credentials
+  token_source: access_token
+  token_placement: header
+  token_header_prefix: Bearer
+  auto_fetch_token: true
+  auto_refresh_token: false
 }
 
 body:json {
@@ -31,16 +47,16 @@ tests {
     expect(res.status).to.equal(200);
     expect(res.headers["content-type"]).to.include("text/event-stream");
   });
-
+  
   test("usage in the last SSE event", function () {
     expect(res.body).to.include('"total_tokens":50');
   });
-
+  
   test("the backend gets no credentials, only the gateway headers", function () {
     expect(res.headers["x-backend-saw-authorization"]).to.equal("false");
     expect(res.headers["x-backend-saw-bucket"]).to.equal("00000000-0000-0000-0000-00000000a001");
   });
-
+  
   test("rate limit headers", function () {
     expect(res.headers).to.have.property("x-ratelimit-limit");
     expect(res.headers).to.have.property("x-ratelimit-remaining");

@@ -2,7 +2,8 @@
 # Deploys the LLM gateway to Azure in four steps:
 #   1. infrastructure (main.bicep with DEPLOY_APPS=false)
 #   2. images: builds llm-envoy, llm-access and db-init with Docker and pushes them
-#      to the registry; imports the OpenTelemetry Collector image
+#      to the registry; imports the OpenTelemetry Collector image (only with
+#      OTLP_LOGS_ENDPOINT: without it Envoy logs to stdout and no collector runs)
 #   3. everything, including the container apps and the db-init job (DEPLOY_APPS=true).
 #      The apps use system-assigned identities, which only exist once the app does:
 #      an app that doesn't exist yet is first deployed with a public placeholder
@@ -60,7 +61,9 @@ build() { # <image> <dockerfile> <context>
 build llm-envoy envoy/Dockerfile envoy
 build llm-access llm-access/Dockerfile llm-access
 build db-init db-init/Dockerfile .
-az acr import -n "$registry" --source "docker.io/$otel_image" --image "$otel_image" --force -o none
+if [ -n "${OTLP_LOGS_ENDPOINT:-}" ]; then
+  az acr import -n "$registry" --source "docker.io/$otel_image" --image "$otel_image" --force -o none
+fi
 
 echo "== 3/4 container apps and db-init job"
 job=$(output dbInitJobName)

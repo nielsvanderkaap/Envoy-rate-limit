@@ -130,7 +130,7 @@ Envoy and the rate limit server run in one container, built by [`envoy/Dockerfil
 
 ## Access logs (OpenTelemetry)
 
-Envoy writes one OTLP log record per request, including requests that are refused (401, 403, 429). It sends the records over OTLP/gRPC to an OpenTelemetry Collector (cluster `otel_collector`, `otel-collector:4317`). The record is written when the request completes, so a streamed response's token usage is included. Envoy also keeps writing its access log line to stdout.
+Envoy writes one OTLP log record per request, including requests that are refused (401, 403, 429). It sends the records over OTLP/gRPC to an OpenTelemetry Collector (cluster `otel_collector`, `otel-collector:4317`). The record is written when the request completes, so a streamed response's token usage is included. Envoy also keeps writing its access log line to stdout. On Azure without Azure Monitor OTLP ingestion, Envoy writes the same attributes as a JSON line to stdout instead, and no collector runs (see `infra/README.md`, *Access logs*).
 
 | Attribute | Value | Source |
 |---|---|---|
@@ -180,7 +180,7 @@ For a service principal or workload identity instead of a managed identity, chan
 - `envoy/envoy.azure.yaml`: the same for Azure (Entra ID, Container Apps addresses), with the model providers' routes and clusters; keep it in step with `envoy.yaml`.
 - `envoy/Dockerfile`, `envoy/start.sh`: the Envoy image with the rate limit server added.
 - `envoy/ratelimit/llm.yaml`: rate limit server domain (no descriptors), built into the image.
-- `otel-collector/`: OpenTelemetry Collector configuration for the access logs (local, Azure Monitor, console).
+- `otel-collector/`: OpenTelemetry Collector configuration for the access logs (local, Azure Monitor).
 - `infra/`: Bicep deployment to Azure and `deploy.sh`.
 - `db-init/`: the init job's image: creates the database and roles, applies the migrations.
 - `bruno/`: Bruno collection with test requests.

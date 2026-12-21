@@ -6,7 +6,7 @@ Deploys the gateway to Azure with [Azure Verified Modules](https://aka.ms/avm) (
 client ──HTTPS──► Container Apps ingress ──► Envoy app ──/v1/<provider>/<model>/, own API key──► Foundry resource per model
                                               │ envoy + rate limit server            primary:   gpt-5.4 · gpt-5.4-mini · gpt-5.4-nano
                                               │                                      secondary: gpt-5.4-mini
-                                              │ otel-collector (sidecar)
+                                              │ otel-collector (sidecar, only with Azure Monitor OTLP ingestion)
                                               ├─ JWKS ──► Microsoft Entra ID
                                               ├─ TCP ──► llm-access app ──Entra token──► PostgreSQL
                                               └─ TLS ──► Azure Managed Redis
@@ -25,7 +25,7 @@ db-init job (manual trigger) ──Entra token──► PostgreSQL: database, ro
 | Azure Database for PostgreSQL | `avm/res/db-for-postgre-sql/flexible-server` | Configuration. **Entra authentication only**; public endpoint, firewall allows Azure services. |
 | Microsoft Foundry (one per model, per provider) | `avm/res/cognitive-services/account` | Kind `AIServices`, one model deployment each (see *LLM backend*). API key authentication, public endpoint. The module writes key 1 to Key Vault. |
 | Container Apps environment | `avm/res/app/managed-environment` | Workload profiles (Consumption), no virtual network. |
-| Container app `envoy` | `avm/res/app/container-app` | Public HTTPS ingress → port 10000. Envoy + rate limit server, collector sidecar. |
+| Container app `envoy` | `avm/res/app/container-app` | Public HTTPS ingress → port 10000. Envoy + rate limit server; collector sidecar only with `otlpLogsEndpoint`. |
 | Container app `llm-access` | `avm/res/app/container-app` | Internal TCP ingress: 9001 (ext_authz), 8080 (API keys). |
 | Container Apps job `db-init` | `avm/res/app/job` | Manual trigger; runs the init scripts. |
 | Role assignments | `avm/ptn/authorization/resource-role-assignment` | For the apps' system-assigned identities: `AcrPull`, `Key Vault Secrets User`, and optionally `Monitoring Metrics Publisher` on the DCR. |
@@ -120,7 +120,7 @@ infra/deploy.sh rg-llmgw-dev westeurope
 
 [`deploy.sh`](deploy.sh) runs four steps:
 1. **Infrastructure:** deploys everything except the apps and the job (`DEPLOY_APPS=false`).
-2. **Images:** builds `llm-envoy`, `llm-access` and `db-init` and pushes them to the registry with tag `IMAGE_TAG` (default: the git commit). Imports the OpenTelemetry Collector image.
+2. **Images:** builds `llm-envoy`, `llm-access` and `db-init` and pushes them to the registry with tag `IMAGE_TAG` (default: the git commit). Imports the OpenTelemetry Collector image when `OTLP_LOGS_ENDPOINT` is set.
 3. **Apps and job:** deploys again with the container apps, the db-init job and their role assignments. On the first run, the apps are bootstrapped first (see *Identity*). After that, the script waits two minutes for the role assignments to take effect.
 4. **Init job:** starts db-init and waits for it.
 
@@ -182,14 +182,26 @@ az containerapp job start -g <rg> -n <dbInitJobName>
 
 ## Access logs
 
-The collector runs as a sidecar in the Envoy app, and Envoy sends to `127.0.0.1:4317`.
-- **Default:** it writes one line per record to the console (`otel-collector/console.yaml`). The lines end up in Log Analytics, table `ContainerAppConsoleLogs_CL`.
-- **Structured records in Azure Monitor:** create Application Insights with OTLP support, as described in the main README under *Access logs*. Then set `OTLP_LOGS_ENDPOINT` and `OTLP_DCR_RESOURCE_ID`. The collector switches to `otel-collector/azure.yaml`, and Envoy's system-assigned identity gets `Monitoring Metrics Publisher` on the DCR.
+Envoy writes one record per request, with the attributes listed in the main README under *Access logs*. Where it goes depends on `OTLP_LOGS_ENDPOINT`:
+- **Default (empty):** no collector runs. Envoy writes each record as one JSON line to stdout, and Container Apps sends it to the environment's Log Analytics workspace, table `ContainerAppConsoleLogs_CL`. Query it with:
+
+  ```kusto
+  ContainerAppConsoleLogs_CL
+  | where ContainerAppName_s == "ca-llmgw-<env>-envoy" and ContainerName_s == "envoy"
+  | extend r = parse_json(Log_s)
+  | where r.log_name == "llm_gateway_requests"
+  | project TimeGenerated, app = r["client.app_id"], model = r["gen_ai.request.model"],
+            status = toint(r["http.response.status_code"]), tokens = toint(r["gen_ai.usage.total_tokens"])
+  ```
+
+- **Structured records in Azure Monitor:** create Application Insights with OTLP support, as described in the main README under *Access logs*. Then set `OTLP_LOGS_ENDPOINT` and `OTLP_DCR_RESOURCE_ID`. The OpenTelemetry Collector then runs as a sidecar with `otel-collector/azure.yaml`, Envoy sends OTLP to it on `127.0.0.1:4317` instead of writing to stdout, and Envoy's system-assigned identity gets `Monitoring Metrics Publisher` on the DCR.
+
+Bicep picks the logger by setting the sampling of the two loggers in `envoy.azure.yaml` to 100 and 0 percent (`__STDOUT_ACCESS_LOG_PERCENT__`, `__OTLP_ACCESS_LOG_PERCENT__`).
 
 ## How the configuration gets to the containers
 
 - **Envoy:** `envoy/envoy.azure.yaml` is a copy of `envoy.yaml` for Azure, plus the provider routes and clusters. Bicep fills in its `__PLACEHOLDERS__` and mounts it as a Container Apps secret volume at `/etc/envoy-azure/envoy.yaml`. **Keep it in step with `envoy.yaml`.**
-- **Collector:** its configuration is mounted the same way at `/etc/otelcol/`.
+- **Collector** (only with `otlpLogsEndpoint`): its configuration is mounted the same way at `/etc/otelcol/`.
 - **Redeploys:** a change to either configuration starts a new revision (`CONFIG_HASH`).
 - **llm-access:** configured with `ACCESS_*` environment variables, as in `.env.example`.
 
@@ -203,7 +215,8 @@ Not yet deployed to Azure. Checked locally:
   - **Authentication:** API keys and OAuth2 worked on the model paths. A missing or invalid token got `401`.
   - **Unknown paths:** got the JSON `404` without calls to llm-access or the rate limit server.
   - **Access logs:** showed the path the client called and the model `secondary/gpt-4o-mini`.
-- **Collector:** `otelcol-contrib validate` on `console.yaml` and `azure.yaml`.
+- **Collector:** `otelcol-contrib validate` on `azure.yaml`.
+- **Access log switch:** `envoy --mode validate` on both renderings (stdout on, OTLP off and the reverse). The stdout rendering wrote one JSON line per request in a local run, with numbers as numbers and empty values left out.
 - **db-init:** run twice against PostgreSQL 17, with a stub for Azure's `pgaadauth_create_principal_with_oid`.
 - **llm-access:** `go test` (including the model set by the route), and `e2e.sh` (39 checks) on the local stack.
 - **Not checked:** model availability and quota in your region. Foundry's model catalogue changes often.

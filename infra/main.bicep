@@ -43,7 +43,7 @@ param imageTag string = 'latest'
 @description('Comma-separated apps to deploy with a public placeholder image, so their system-assigned identities exist and get their roles before the real image is pulled: any of envoy, llm-access, db-init. deploy.sh sets it for apps that don\'t exist yet.')
 param bootstrap string = ''
 
-@description('OpenTelemetry Collector image (repository:tag) in the registry; deploy.sh imports it.')
+@description('OpenTelemetry Collector image (repository:tag) in the registry; deploy.sh imports it. Only used with otlpLogsEndpoint.')
 param otelCollectorImage string = 'otel/opentelemetry-collector-contrib:0.167.0'
 
 // Microsoft Entra ID -----------------------------------------------------------
@@ -496,6 +496,10 @@ var envoyPlaceholders = {
   JWKS_URI: '${loginEndpoint}${tenant().tenantId}/discovery/v2.0/keys'
   JWKS_HOST: loginHost
   LLM_ACCESS_HOST: deployApps ? llmAccessApp!.outputs.fqdn : ''
+  // Which access logger writes (sampling in percent): the JSON line on stdout for
+  // Log Analytics, or OTLP to the collector, which only runs with useAzureMonitor.
+  STDOUT_ACCESS_LOG_PERCENT: useAzureMonitor ? '0' : '100'
+  OTLP_ACCESS_LOG_PERCENT: useAzureMonitor ? '100' : '0'
 }
 var envoyConfig = reduce(
   // and the Foundry host name of every model: __HOST_<PROVIDER>_<MODEL>__
@@ -504,15 +508,16 @@ var envoyConfig = reduce(
   (config, p) => replace(config, '__${p.key}__', p.value)
 )
 
-var otelAccessLogConfig = loadTextContent('../otel-collector/access-log.yaml')
-var otelExporterConfig = useAzureMonitor
-  ? loadTextContent('../otel-collector/azure.yaml')
-  : loadTextContent('../otel-collector/console.yaml')
+// The collector's configuration; it only runs with useAzureMonitor.
+var otelAccessLogConfig = useAzureMonitor ? loadTextContent('../otel-collector/access-log.yaml') : ''
+var otelExporterConfig = useAzureMonitor ? loadTextContent('../otel-collector/azure.yaml') : ''
 
-// Envoy + rate limit server (one container), and the OpenTelemetry Collector as a
-// sidecar for the access logs. Public HTTPS ingress; TLS ends at the ingress.
-// The system-assigned identity pulls the images, reads the Key Vault secrets and,
-// in the collector (otel-collector/azure.yaml), sends to Azure Monitor.
+// Envoy + rate limit server (one container). With useAzureMonitor, also the
+// OpenTelemetry Collector as a sidecar that sends the access logs to Azure Monitor;
+// otherwise Envoy writes them to stdout, and Container Apps sends them to Log
+// Analytics. Public HTTPS ingress; TLS ends at the ingress. The system-assigned
+// identity pulls the images, reads the Key Vault secrets and, in the collector
+// (otel-collector/azure.yaml), sends to Azure Monitor.
 module envoyApp 'br/public:avm/res/app/container-app:0.23.1' = if (deployApps) {
   name: 'envoyApp'
   dependsOn: [foundry, redisKeySecret] // the Redis and models' keys must be in Key Vault
@@ -534,10 +539,14 @@ module envoyApp 'br/public:avm/res/app/container-app:0.23.1' = if (deployApps) {
       : concat(
           [
             { name: 'envoy-config', value: envoyConfig }
-            { name: 'otel-access-log', value: otelAccessLogConfig }
-            { name: 'otel-exporter', value: otelExporterConfig }
             { name: 'redis-key', keyVaultUrl: '${keyVault.outputs.uri}secrets/${redisKeySecretName}', identity: 'System' }
           ],
+          useAzureMonitor
+            ? [
+                { name: 'otel-access-log', value: otelAccessLogConfig }
+                { name: 'otel-exporter', value: otelExporterConfig }
+              ]
+            : [],
           // The models' API keys, written to Key Vault by the Foundry modules.
           map(llmModels, m => {
             name: m.keySecret
@@ -547,53 +556,65 @@ module envoyApp 'br/public:avm/res/app/container-app:0.23.1' = if (deployApps) {
         )
     volumes: bootstrapEnvoy
       ? []
-      : [
-          {
-            name: 'envoy-config'
-            storageType: 'Secret'
-            secrets: [{ secretRef: 'envoy-config', path: 'envoy.yaml' }]
-          }
-          {
-            name: 'otel-config'
-            storageType: 'Secret'
-            secrets: [
-              { secretRef: 'otel-access-log', path: 'access-log.yaml' }
-              { secretRef: 'otel-exporter', path: 'exporter.yaml' }
-            ]
-          }
-        ]
+      : concat(
+          [
+            {
+              name: 'envoy-config-volume' // not the secret's name: Container Apps makes a volume per secret too
+              storageType: 'Secret'
+              secrets: [{ secretRef: 'envoy-config', path: 'envoy.yaml' }]
+            }
+          ],
+          useAzureMonitor
+            ? [
+                {
+                  name: 'otel-config-volume'
+                  storageType: 'Secret'
+                  secrets: [
+                    { secretRef: 'otel-access-log', path: 'access-log.yaml' }
+                    { secretRef: 'otel-exporter', path: 'exporter.yaml' }
+                  ]
+                }
+              ]
+            : []
+        )
     containers: bootstrapEnvoy
       ? [{ name: 'envoy', image: placeholderImage, resources: { cpu: json('0.5'), memory: '1Gi' } }]
-      : [
-          {
-            name: 'envoy'
-            image: '${registryServer}/llm-envoy:${imageTag}'
-            args: ['envoy', '-c', '/etc/envoy-azure/envoy.yaml']
-            resources: { cpu: json('0.5'), memory: '1Gi' }
-            env: concat(
-              [
-                // Rate limit server (envoyproxy/ratelimit); fixed settings in envoy/Dockerfile.
-                { name: 'REDIS_URL', value: '${redis.outputs.hostName}:10000' }
-                { name: 'REDIS_TLS', value: 'true' }
-                { name: 'REDIS_AUTH', secretRef: 'redis-key' }
-                { name: 'LOG_LEVEL', value: 'warn' }
-                // Secret volumes don't start a new revision: this does, when the configuration changes.
-                { name: 'CONFIG_HASH', value: uniqueString(envoyConfig, otelAccessLogConfig, otelExporterConfig) }
-              ],
-              // The models' API keys, read by the routes (%ENVIRONMENT(LLM_KEY_...)%).
-              map(llmModels, m => { name: m.keyEnv, secretRef: m.keySecret })
-            )
-            volumeMounts: [{ volumeName: 'envoy-config', mountPath: '/etc/envoy-azure' }]
-          }
-          {
-            name: 'otel-collector'
-            image: '${registryServer}/${otelCollectorImage}'
-            args: ['--config=/etc/otelcol/access-log.yaml', '--config=/etc/otelcol/exporter.yaml']
-            resources: { cpu: json('0.25'), memory: '0.5Gi' }
-            env: useAzureMonitor ? [{ name: 'AZURE_MONITOR_LOGS_ENDPOINT', value: otlpLogsEndpoint }] : []
-            volumeMounts: [{ volumeName: 'otel-config', mountPath: '/etc/otelcol' }]
-          }
-        ]
+      : concat(
+          [
+            {
+              name: 'envoy'
+              image: '${registryServer}/llm-envoy:${imageTag}'
+              args: ['envoy', '-c', '/etc/envoy-azure/envoy.yaml']
+              resources: { cpu: json('0.5'), memory: '1Gi' }
+              env: concat(
+                [
+                  // Rate limit server (envoyproxy/ratelimit); fixed settings in envoy/Dockerfile.
+                  { name: 'REDIS_URL', value: '${redis.outputs.hostName}:10000' }
+                  { name: 'REDIS_TLS', value: 'true' }
+                  { name: 'REDIS_AUTH', secretRef: 'redis-key' }
+                  { name: 'LOG_LEVEL', value: 'warn' }
+                  // Secret volumes don't start a new revision: this does, when the configuration changes.
+                  { name: 'CONFIG_HASH', value: uniqueString(envoyConfig, otelAccessLogConfig, otelExporterConfig) }
+                ],
+                // The models' API keys, read by the routes (%ENVIRONMENT(LLM_KEY_...)%).
+                map(llmModels, m => { name: m.keyEnv, secretRef: m.keySecret })
+              )
+              volumeMounts: [{ volumeName: 'envoy-config-volume', mountPath: '/etc/envoy-azure' }]
+            }
+          ],
+          useAzureMonitor
+            ? [
+                {
+                  name: 'otel-collector'
+                  image: '${registryServer}/${otelCollectorImage}'
+                  args: ['--config=/etc/otelcol/access-log.yaml', '--config=/etc/otelcol/exporter.yaml']
+                  resources: { cpu: json('0.25'), memory: '0.5Gi' }
+                  env: [{ name: 'AZURE_MONITOR_LOGS_ENDPOINT', value: otlpLogsEndpoint }]
+                  volumeMounts: [{ volumeName: 'otel-config-volume', mountPath: '/etc/otelcol' }]
+                }
+              ]
+            : []
+        )
   }
 }
 

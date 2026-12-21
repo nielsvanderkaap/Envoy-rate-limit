@@ -1,0 +1,2 @@
+# Bruno environment for the Azure deployment: holds a client secret.
+bruno/environments/azure.bru
