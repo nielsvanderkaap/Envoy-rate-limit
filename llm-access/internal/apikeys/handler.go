@@ -15,8 +15,8 @@ import (
 	"strings"
 	"time"
 
-	"example.com/llm-gateway/internal/authz"
-	"example.com/llm-gateway/internal/store"
+	"example.com/llm-access/internal/authz"
+	"example.com/llm-access/internal/store"
 )
 
 type Handler struct {

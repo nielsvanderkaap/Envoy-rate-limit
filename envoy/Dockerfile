@@ -1,7 +1,7 @@
 # Envoy plus the stock Envoy rate limit server (envoyproxy/ratelimit) in one image.
 # Envoy reaches the rate limit server on 127.0.0.1:8081; it counts in Redis
 # (REDIS_URL) and takes the limits from the requests, as overrides set by
-# gateway-service. envoy.yaml is mounted at /etc/envoy/envoy.yaml at run time.
+# llm-access. envoy.yaml is mounted at /etc/envoy/envoy.yaml at run time.
 
 # Pin both to a version or digest in production. The rate limit server needs
 # per-descriptor hits_addend (merged December 2024); Envoy needs sse_to_metadata.

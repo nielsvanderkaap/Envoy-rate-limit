@@ -7,4 +7,4 @@ RUN CGO_ENABLED=0 go build -o /out/ ./cmd/... ./testing/...
 
 FROM gcr.io/distroless/static-debian12
 COPY --from=build /out/ /usr/local/bin/
-ENTRYPOINT ["/usr/local/bin/gateway"]
+ENTRYPOINT ["/usr/local/bin/llm-access"]

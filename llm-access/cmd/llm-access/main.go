@@ -1,10 +1,10 @@
-// Command gateway serves, for Envoy:
+// Command llm-access serves, for Envoy:
 //   - gRPC: external authorization (OAuth2 + API keys), which also returns the limits
 //     the Envoy rate limit server enforces
 //   - HTTP: the self-service API key endpoints (reached only through Envoy)
 //
-// Settings come from GATEWAY_* environment variables (e.g. GATEWAY_DATABASE_URL,
-// GATEWAY_CACHE_TTL=10s); see .env.example.
+// Settings come from ACCESS_* environment variables (e.g. ACCESS_DATABASE_URL,
+// ACCESS_CACHE_TTL=10s); see .env.example.
 package main
 
 import (
@@ -22,11 +22,11 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc"
 
-	"example.com/llm-gateway/internal/apikeys"
-	"example.com/llm-gateway/internal/authz"
-	"example.com/llm-gateway/internal/cache"
-	"example.com/llm-gateway/internal/config"
-	"example.com/llm-gateway/internal/store"
+	"example.com/llm-access/internal/apikeys"
+	"example.com/llm-access/internal/authz"
+	"example.com/llm-access/internal/cache"
+	"example.com/llm-access/internal/config"
+	"example.com/llm-access/internal/store"
 )
 
 func main() {
@@ -37,7 +37,7 @@ func main() {
 
 	poolCfg, err := pgxpool.ParseConfig(cfg.Database.URL)
 	if err != nil {
-		log.Fatalf("GATEWAY_DATABASE_URL: %v", err)
+		log.Fatalf("ACCESS_DATABASE_URL: %v", err)
 	}
 	poolCfg.MaxConns = cfg.Database.MaxConns
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
@@ -47,7 +47,7 @@ func main() {
 	defer pool.Close()
 	st := store.New(pool)
 
-	// Revoked keys and changed limits take effect within GATEWAY_CACHE_TTL.
+	// Revoked keys and changed limits take effect within ACCESS_CACHE_TTL.
 	principals := cache.New[string, store.Principal](cfg.Cache.TTL, cfg.Cache.MaxPrincipals)
 	models := cache.New[authz.ModelKey, store.ModelLimits](cfg.Cache.TTL, cfg.Cache.MaxModelLimits)
 
@@ -74,7 +74,7 @@ func main() {
 		}
 	}()
 
-	log.Printf("gateway: settings from %s; ext_authz on %s, API keys on %s", source, cfg.Listen.GRPC, cfg.Listen.HTTP)
+	log.Printf("llm-access: settings from %s; ext_authz on %s, API keys on %s", source, cfg.Listen.GRPC, cfg.Listen.HTTP)
 	<-ctx.Done()
 	shutdown, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
@@ -82,7 +82,7 @@ func main() {
 	gs.GracefulStop()
 }
 
-// loadConfig reads the GATEWAY_* environment variables and exits on an error.
+// loadConfig reads the ACCESS_* environment variables and exits on an error.
 func loadConfig() (config.Config, string) {
 	cfg, set, err := config.Load()
 	if err != nil {

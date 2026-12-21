@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"example.com/llm-gateway/internal/limits"
+	"example.com/llm-access/internal/limits"
 )
 
 var (

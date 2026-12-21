@@ -1,4 +1,4 @@
-module example.com/llm-gateway
+module example.com/llm-access
 
 go 1.26.0
 

@@ -3,25 +3,25 @@ services:
   postgres:
     image: postgres:17-alpine
     environment:
-      POSTGRES_USER: gateway
-      POSTGRES_PASSWORD: gateway       # local testing only
-      POSTGRES_DB: gateway
+      POSTGRES_USER: access
+      POSTGRES_PASSWORD: access        # local testing only
+      POSTGRES_DB: access
     volumes:
-      - ./gateway-service/migrations/001_schema.sql:/docker-entrypoint-initdb.d/001_schema.sql:ro
-      - ./gateway-service/testing/seed.sql:/docker-entrypoint-initdb.d/900_seed.sql:ro
+      - ./llm-access/migrations/001_schema.sql:/docker-entrypoint-initdb.d/001_schema.sql:ro
+      - ./llm-access/testing/seed.sql:/docker-entrypoint-initdb.d/900_seed.sql:ro
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "gateway"]
+      test: ["CMD", "pg_isready", "-U", "access"]
       interval: 1s
       retries: 30
 
-  gateway:
-    image: llm-gateway:dev
-    build: ./gateway-service
+  llm-access:
+    image: llm-access:dev
+    build: ./llm-access
     pull_policy: build
-    environment:                       # all settings: gateway-service/.env.example
-      GATEWAY_DATABASE_URL: postgres://gateway:gateway@postgres:5432/gateway
-      GATEWAY_DATABASE_MAX_CONNS: "5"
-      GATEWAY_CACHE_TTL: 2s            # short, so revocation shows up quickly in tests
+    environment:                       # all settings: llm-access/.env.example
+      ACCESS_DATABASE_URL: postgres://access:access@postgres:5432/access
+      ACCESS_DATABASE_MAX_CONNS: "5"
+      ACCESS_CACHE_TTL: 2s             # short, so revocation shows up quickly in tests
     depends_on:
       postgres: { condition: service_healthy }
 
@@ -29,17 +29,17 @@ services:
     image: redis:7-alpine
 
   fake-idp:
-    image: llm-gateway:dev
+    image: llm-access:dev
     pull_policy: never
     entrypoint: ["/usr/local/bin/fake-idp"]
     ports: ["9000:9000"]
-    depends_on: [gateway]              # makes sure the image is built first
+    depends_on: [llm-access]           # makes sure the image is built first
 
   fake-llm:
-    image: llm-gateway:dev
+    image: llm-access:dev
     pull_policy: never
     entrypoint: ["/usr/local/bin/fake-llm"]
-    depends_on: [gateway]
+    depends_on: [llm-access]
 
   # Receives Envoy's access logs (OTLP/gRPC) and prints them. Production uses
   # otel-collector/azure.yaml, which sends them to Azure Log Analytics.
@@ -64,4 +64,4 @@ services:
     ports:
       - "10000:10000"
       - "9901:9901"
-    depends_on: [gateway, redis, fake-idp, fake-llm, otel-collector]
+    depends_on: [llm-access, redis, fake-idp, fake-llm, otel-collector]

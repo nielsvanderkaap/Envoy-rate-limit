@@ -1,7 +1,7 @@
 # Request path:
 #   jwt_authn         validates OAuth2 access tokens (skipped for API keys)
 #   json_to_metadata  reads "model" from the JSON request body
-#   ext_authz         gateway service: JWT claims or API key -> bucket; checks the model;
+#   ext_authz         llm-access: JWT claims or API key -> bucket; checks the model;
 #                     returns the limits for (client app, model) as metadata
 #   sse_to_metadata   reads usage.total_tokens from the last SSE event of the response
 #   ratelimit         stock envoyproxy/ratelimit server: counts per (bucket, model, month) in Redis,
@@ -94,7 +94,7 @@ static_resources:
               routes:
               # Self-service API keys: OAuth2 only, no rate limit.
               - match: { prefix: "/v1/api-keys" }
-                route: { cluster: gateway_http, timeout: 5s }
+                route: { cluster: llm_access_http, timeout: 5s }
                 typed_per_filter_config:
                   envoy.filters.http.ext_authz:
                     "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
@@ -195,7 +195,7 @@ static_resources:
               "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
               transport_api_version: V3
               grpc_service:
-                envoy_grpc: { cluster_name: gateway_grpc }
+                envoy_grpc: { cluster_name: llm_access_grpc }
                 timeout: 0.5s
               failure_mode_allow: false
               status_on_error: { code: ServiceUnavailable }
@@ -241,7 +241,7 @@ static_resources:
       - lb_endpoints:
         - endpoint: { address: { socket_address: { address: fake-llm, port_value: 8000 } } }
 
-  - name: gateway_grpc
+  - name: llm_access_grpc
     type: STRICT_DNS
     connect_timeout: 1s
     typed_extension_protocol_options:
@@ -249,10 +249,10 @@ static_resources:
         "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
         explicit_http_config: { http2_protocol_options: {} }
     load_assignment:
-      cluster_name: gateway_grpc
+      cluster_name: llm_access_grpc
       endpoints:
       - lb_endpoints:
-        - endpoint: { address: { socket_address: { address: gateway, port_value: 9001 } } }
+        - endpoint: { address: { socket_address: { address: llm-access, port_value: 9001 } } }
 
   # The rate limit server runs in the same container (see Dockerfile / start.sh).
   - name: ratelimit
@@ -268,14 +268,14 @@ static_resources:
       - lb_endpoints:
         - endpoint: { address: { socket_address: { address: 127.0.0.1, port_value: 8081 } } }
 
-  - name: gateway_http
+  - name: llm_access_http
     type: STRICT_DNS
     connect_timeout: 1s
     load_assignment:
-      cluster_name: gateway_http
+      cluster_name: llm_access_http
       endpoints:
       - lb_endpoints:
-        - endpoint: { address: { socket_address: { address: gateway, port_value: 8080 } } }
+        - endpoint: { address: { socket_address: { address: llm-access, port_value: 8080 } } }
 
   # OpenTelemetry Collector, OTLP/gRPC. Local: the otel-collector service in
   # docker-compose.yaml. Production: a collector that exports to Azure Log Analytics

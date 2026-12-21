@@ -16,7 +16,7 @@ func env(vars map[string]string) func(string) (string, bool) {
 }
 
 func TestDefaultsNeedOnlyTheDatabaseURL(t *testing.T) {
-	cfg, used, err := load(env(map[string]string{"GATEWAY_DATABASE_URL": "postgres://db/gw"}))
+	cfg, used, err := load(env(map[string]string{"ACCESS_DATABASE_URL": "postgres://db/gw"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -25,23 +25,23 @@ func TestDefaultsNeedOnlyTheDatabaseURL(t *testing.T) {
 	if !reflect.DeepEqual(cfg, want) {
 		t.Fatalf("got %+v\nwant %+v", cfg, want)
 	}
-	if !slices.Equal(used, []string{"GATEWAY_DATABASE_URL"}) {
+	if !slices.Equal(used, []string{"ACCESS_DATABASE_URL"}) {
 		t.Fatalf("used = %v", used)
 	}
 }
 
 func TestEverySettingFromEnvironment(t *testing.T) {
 	cfg, used, err := load(env(map[string]string{
-		"GATEWAY_LISTEN_GRPC":              ":7000",
-		"GATEWAY_LISTEN_HTTP":              ":7001",
-		"GATEWAY_DATABASE_URL":             "postgres://db/gw",
-		"GATEWAY_DATABASE_MAX_CONNS":       "25",
-		"GATEWAY_AUTH_CLIENT_ID_CLAIMS":    " azp , appid ,",
-		"GATEWAY_AUTH_AUTO_CREATE_BUCKETS": "false",
-		"GATEWAY_CACHE_TTL":                "2s",
-		"GATEWAY_CACHE_MAX_PRINCIPALS":     "10",
-		"GATEWAY_CACHE_MAX_MODEL_LIMITS":   "20",
-		"GATEWAY_SHUTDOWN_TIMEOUT":         "1m",
+		"ACCESS_LISTEN_GRPC":              ":7000",
+		"ACCESS_LISTEN_HTTP":              ":7001",
+		"ACCESS_DATABASE_URL":             "postgres://db/gw",
+		"ACCESS_DATABASE_MAX_CONNS":       "25",
+		"ACCESS_AUTH_CLIENT_ID_CLAIMS":    " azp , appid ,",
+		"ACCESS_AUTH_AUTO_CREATE_BUCKETS": "false",
+		"ACCESS_CACHE_TTL":                "2s",
+		"ACCESS_CACHE_MAX_PRINCIPALS":     "10",
+		"ACCESS_CACHE_MAX_MODEL_LIMITS":   "20",
+		"ACCESS_SHUTDOWN_TIMEOUT":         "1m",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -63,24 +63,24 @@ func TestEverySettingFromEnvironment(t *testing.T) {
 
 func TestEmptyVariablesAreIgnored(t *testing.T) {
 	cfg, used, err := load(env(map[string]string{
-		"GATEWAY_DATABASE_URL": "postgres://db/gw",
-		"GATEWAY_CACHE_TTL":    "  ",
+		"ACCESS_DATABASE_URL": "postgres://db/gw",
+		"ACCESS_CACHE_TTL":    "  ",
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Cache.TTL != Default().Cache.TTL || slices.Contains(used, "GATEWAY_CACHE_TTL") {
+	if cfg.Cache.TTL != Default().Cache.TTL || slices.Contains(used, "ACCESS_CACHE_TTL") {
 		t.Fatalf("cache ttl = %v, used = %v", cfg.Cache.TTL, used)
 	}
 }
 
 func TestEnvNames(t *testing.T) {
 	want := []string{
-		"GATEWAY_LISTEN_GRPC", "GATEWAY_LISTEN_HTTP",
-		"GATEWAY_DATABASE_URL", "GATEWAY_DATABASE_MAX_CONNS",
-		"GATEWAY_AUTH_CLIENT_ID_CLAIMS", "GATEWAY_AUTH_AUTO_CREATE_BUCKETS",
-		"GATEWAY_CACHE_TTL", "GATEWAY_CACHE_MAX_PRINCIPALS", "GATEWAY_CACHE_MAX_MODEL_LIMITS",
-		"GATEWAY_SHUTDOWN_TIMEOUT",
+		"ACCESS_LISTEN_GRPC", "ACCESS_LISTEN_HTTP",
+		"ACCESS_DATABASE_URL", "ACCESS_DATABASE_MAX_CONNS",
+		"ACCESS_AUTH_CLIENT_ID_CLAIMS", "ACCESS_AUTH_AUTO_CREATE_BUCKETS",
+		"ACCESS_CACHE_TTL", "ACCESS_CACHE_MAX_PRINCIPALS", "ACCESS_CACHE_MAX_MODEL_LIMITS",
+		"ACCESS_SHUTDOWN_TIMEOUT",
 	}
 	if got := EnvNames(); !slices.Equal(got, want) {
 		t.Fatalf("EnvNames() = %v\nwant %v", got, want)
@@ -90,23 +90,23 @@ func TestEnvNames(t *testing.T) {
 func TestErrors(t *testing.T) {
 	for name, vars := range map[string]map[string]string{
 		"no database url":  {},
-		"bad integer":      {"GATEWAY_DATABASE_MAX_CONNS": "many"},
-		"bad boolean":      {"GATEWAY_AUTH_AUTO_CREATE_BUCKETS": "perhaps"},
-		"bad duration":     {"GATEWAY_CACHE_TTL": "soon"},
-		"zero cache size":  {"GATEWAY_CACHE_MAX_PRINCIPALS": "0"},
-		"negative timeout": {"GATEWAY_SHUTDOWN_TIMEOUT": "-1s"},
-		"only commas":      {"GATEWAY_AUTH_CLIENT_ID_CLAIMS": ",,"},
+		"bad integer":      {"ACCESS_DATABASE_MAX_CONNS": "many"},
+		"bad boolean":      {"ACCESS_AUTH_AUTO_CREATE_BUCKETS": "perhaps"},
+		"bad duration":     {"ACCESS_CACHE_TTL": "soon"},
+		"zero cache size":  {"ACCESS_CACHE_MAX_PRINCIPALS": "0"},
+		"negative timeout": {"ACCESS_SHUTDOWN_TIMEOUT": "-1s"},
+		"only commas":      {"ACCESS_AUTH_CLIENT_ID_CLAIMS": ",,"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if name != "no database url" {
-				vars["GATEWAY_DATABASE_URL"] = "postgres://db/gw"
+				vars["ACCESS_DATABASE_URL"] = "postgres://db/gw"
 			}
 			_, _, err := load(env(vars))
 			if err == nil {
 				t.Fatal("expected an error")
 			}
 			for k := range vars {
-				if k != "GATEWAY_DATABASE_URL" && !strings.Contains(err.Error(), k) {
+				if k != "ACCESS_DATABASE_URL" && !strings.Contains(err.Error(), k) {
 					t.Errorf("error should name %s: %v", k, err)
 				}
 			}

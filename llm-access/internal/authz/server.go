@@ -23,9 +23,9 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/types/known/structpb"
 
-	"example.com/llm-gateway/internal/cache"
-	"example.com/llm-gateway/internal/limits"
-	"example.com/llm-gateway/internal/store"
+	"example.com/llm-access/internal/cache"
+	"example.com/llm-access/internal/limits"
+	"example.com/llm-access/internal/store"
 )
 
 // Metadata namespaces, as configured in envoy.yaml.

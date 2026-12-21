@@ -22,7 +22,7 @@ body:json {
 }
 
 script:pre-request {
-  // The gateway caches key lookups for GATEWAY_CACHE_TTL (2s in the test stack).
+  // llm-access caches key lookups for ACCESS_CACHE_TTL (2s in the test stack).
   await bru.sleep(2500);
 }
 

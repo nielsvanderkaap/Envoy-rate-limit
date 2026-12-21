@@ -6,7 +6,7 @@ Envoy sits in front of the LLM backends. Callers authenticate with an OAuth2 acc
 client ──► Envoy ─────────────────────────────────────────────► LLM backend (SSE)
             1 jwt_authn         validate OAuth2 JWT (JWKS)
             2 json_to_metadata  "model" from the request body
-            3 ext_authz ────────► gateway-service (Go) ──► PostgreSQL
+            3 ext_authz ────────► llm-access (Go) ───────► PostgreSQL
             │                       identity → bucket, model check,      (configuration)
             │                       limits for (client app, model) as metadata
             4 sse_to_metadata   usage.total_tokens from the last SSE event
@@ -16,7 +16,7 @@ client ──► Envoy ───────────────────
 ```
 
 **The split:**
-- **gateway-service** decides *who* the caller is, *which* bucket they count against, and *what* their limits are.
+- **llm-access** decides *who* the caller is, *which* bucket they count against, and *what* their limits are.
 - **envoyproxy/ratelimit** only counts and compares. Its config declares the domain and no descriptors. It runs in the Envoy container (see [Envoy container](#envoy-container)).
 
 ## Concepts
@@ -24,7 +24,7 @@ client ──► Envoy ───────────────────
 | | |
 |---|---|
 | **Client application** | An OAuth2 client (`client_id` claim, or `azp`). Limits are configured per client application and model. |
-| **Bucket** | What usage is counted against. Belongs to one client application. `(client_id, sub)` maps to a bucket through `bucket_members`, so several users can share one. A user without a mapping gets a personal bucket on first use (`GATEWAY_AUTH_AUTO_CREATE_BUCKETS=true`) or is refused (`false`). |
+| **Bucket** | What usage is counted against. Belongs to one client application. `(client_id, sub)` maps to a bucket through `bucket_members`, so several users can share one. A user without a mapping gets a personal bucket on first use (`ACCESS_AUTH_AUTO_CREATE_BUCKETS=true`) or is refused (`false`). |
 | **API key** | Created by a user with their OAuth2 token. It maps to that user's bucket, so OAuth2 calls and API key calls share the same budget. Every key starts with `GW_` and is only accepted as `Authorization: Bearer GW_…`. Only the SHA-256 of the key is stored. |
 | **Model limits** | Rows in `model_limits` for `(client_app, model)`: at most `amount` `requests` and/or `tokens` per calendar month, per bucket. Both must allow a request. `model = '*'` covers every model without its own rows, as one shared budget. A model with neither its own rows nor `'*'` rows is refused with 403. |
 
@@ -47,7 +47,7 @@ GET    /v1/api-keys                                                    → keys 
 DELETE /v1/api-keys/{id}                                               → 204
 ```
 
-An API key can't be used to manage API keys. A revoked key stops working within `GATEWAY_CACHE_TTL` (30 s by default).
+An API key can't be used to manage API keys. A revoked key stops working within `ACCESS_CACHE_TTL` (30 s by default).
 
 ## Rate limiting
 
@@ -91,27 +91,27 @@ insert into model_limits (client_app_id, model, kind, amount) values
   ('chat-app', 'gpt-4o', 'tokens',   2000000);
 ```
 
-Changes take effect within `GATEWAY_CACHE_TTL`. Amounts are at most 4294967295, the API's uint32.
+Changes take effect within `ACCESS_CACHE_TTL`. Amounts are at most 4294967295, the API's uint32.
 
-### Gateway service settings
+### llm-access settings
 
-All settings come from `GATEWAY_*` environment variables. [`gateway-service/.env.example`](gateway-service/.env.example) lists every variable with its default and an explanation; you can use it with `docker run --env-file` or compose's `env_file`.
+All settings come from `ACCESS_*` environment variables. [`llm-access/.env.example`](llm-access/.env.example) lists every variable with its default and an explanation; you can use it with `docker run --env-file` or compose's `env_file`.
 
 | Variable | Default | |
 |---|---|---|
-| `GATEWAY_LISTEN_GRPC` / `GATEWAY_LISTEN_HTTP` | `:9001` / `:8080` | ext_authz / API key endpoints |
-| `GATEWAY_DATABASE_URL` | required | PostgreSQL connection URL, including the password |
-| `GATEWAY_DATABASE_MAX_CONNS` | `10` | connection pool size |
-| `GATEWAY_AUTH_CLIENT_ID_CLAIMS` | `client_id,azp` | first non-empty claim is the client application |
-| `GATEWAY_AUTH_AUTO_CREATE_BUCKETS` | `true` | personal bucket for unmapped users; `false` → 403 |
-| `GATEWAY_CACHE_TTL` | `30s` | identities, key lookups and limits |
-| `GATEWAY_CACHE_MAX_PRINCIPALS` | `100000` | cache size |
-| `GATEWAY_CACHE_MAX_MODEL_LIMITS` | `10000` | cache size |
-| `GATEWAY_SHUTDOWN_TIMEOUT` | `10s` | wait for in-flight requests on shutdown |
+| `ACCESS_LISTEN_GRPC` / `ACCESS_LISTEN_HTTP` | `:9001` / `:8080` | ext_authz / API key endpoints |
+| `ACCESS_DATABASE_URL` | required | PostgreSQL connection URL, including the password |
+| `ACCESS_DATABASE_MAX_CONNS` | `10` | connection pool size |
+| `ACCESS_AUTH_CLIENT_ID_CLAIMS` | `client_id,azp` | first non-empty claim is the client application |
+| `ACCESS_AUTH_AUTO_CREATE_BUCKETS` | `true` | personal bucket for unmapped users; `false` → 403 |
+| `ACCESS_CACHE_TTL` | `30s` | identities, key lookups and limits |
+| `ACCESS_CACHE_MAX_PRINCIPALS` | `100000` | cache size |
+| `ACCESS_CACHE_MAX_MODEL_LIMITS` | `10000` | cache size |
+| `ACCESS_SHUTDOWN_TIMEOUT` | `10s` | wait for in-flight requests on shutdown |
 
 - **Format:** lists are comma-separated, durations use Go syntax (`30s`, `5m`), booleans are `true`/`false`. Empty variables are ignored.
-- **Errors:** a missing `GATEWAY_DATABASE_URL` or an invalid value stops the service at startup, e.g. `GATEWAY_CACHE_TTL: time: invalid duration "soon"`.
-- **Startup log:** it names the variables that were set, never their values, e.g. `settings from defaults + GATEWAY_DATABASE_URL, GATEWAY_CACHE_TTL`.
+- **Errors:** a missing `ACCESS_DATABASE_URL` or an invalid value stops the service at startup, e.g. `ACCESS_CACHE_TTL: time: invalid duration "soon"`.
+- **Startup log:** it names the variables that were set, never their values, e.g. `settings from defaults + ACCESS_DATABASE_URL, ACCESS_CACHE_TTL`.
 
 Other places to configure:
 - **Your authorization server:** set `issuer`, `audiences` and `remote_jwks` in `envoy.yaml`.
@@ -170,19 +170,19 @@ For a service principal or workload identity instead of a managed identity, chan
 - `envoy/ratelimit/llm.yaml`: rate limit server domain (no descriptors), built into the image.
 - `otel-collector/`: OpenTelemetry Collector configuration for the access logs (local and Azure).
 - `bruno/`: Bruno collection with test requests.
-- `gateway-service/migrations/001_schema.sql`: configuration tables.
-- `gateway-service/internal/authz`: ext_authz (JWT claims or API key → bucket, model check, limit metadata).
-- `gateway-service/internal/apikeys`: API key endpoints.
-- `gateway-service/internal/store`: all SQL.
-- `gateway-service/internal/config`: reads the `GATEWAY_*` environment variables.
-- `gateway-service/.env.example`: every variable with its default.
-- `gateway-service/testing/`: fake IdP, fake LLM, example `seed.sql` and `e2e.sh`.
+- `llm-access/migrations/001_schema.sql`: configuration tables.
+- `llm-access/internal/authz`: ext_authz (JWT claims or API key → bucket, model check, limit metadata).
+- `llm-access/internal/apikeys`: API key endpoints.
+- `llm-access/internal/store`: all SQL.
+- `llm-access/internal/config`: reads the `ACCESS_*` environment variables.
+- `llm-access/.env.example`: every variable with its default.
+- `llm-access/testing/`: fake IdP, fake LLM, example `seed.sql` and `e2e.sh`.
 
 ## Run the tests
 
 ```sh
 docker compose -p llmgw up -d --build
-bash gateway-service/testing/e2e.sh
+bash llm-access/testing/e2e.sh
 docker compose -p llmgw down -v
 ```
 
@@ -207,7 +207,7 @@ It can be run repeatedly on the same stack: chat calls use gpt-4.1 (chat-app's l
 - **A client that disconnects mid-stream is not charged tokens.**
 - **Only `text/event-stream` responses are charged tokens.** Non-streaming responses are not.
 - **The rate limit server needs a recent build.** Per-descriptor `hits_addend` (which the check and the charge rely on) was added in December 2024. Pin a commit tag of `envoyproxy/ratelimit` instead of `master` (build argument `RATELIMIT_IMAGE` in `envoy/Dockerfile`).
-- **The gateway's HTTP port must only be reachable from Envoy.** The API key endpoints trust the `x-gw-*` headers that ext_authz sets.
+- **llm-access's HTTP port must only be reachable from Envoy.** The API key endpoints trust the `x-gw-*` headers that ext_authz sets.
 - **The request body is buffered** for `json_to_metadata`, to read the model. Responses still stream.
 - **Budgets reset in full on the 1st.** A bucket can use its whole budget on the last day of a month and again on the 1st. There is no carry-over of unused budget.
 - **Envoy marks `sse_to_metadata` and the JSON content parser as work-in-progress.**

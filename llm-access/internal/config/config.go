@@ -1,5 +1,5 @@
-// Package config reads the gateway service's settings from GATEWAY_* environment
-// variables. Every setting has a default except GATEWAY_DATABASE_URL.
+// Package config reads llm-access's settings from ACCESS_* environment
+// variables. Every setting has a default except ACCESS_DATABASE_URL.
 package config
 
 import (
@@ -18,33 +18,33 @@ type Config struct {
 	Auth     Auth
 	Cache    Cache
 	// How long to wait for in-flight requests on shutdown.
-	ShutdownTimeout time.Duration `env:"GATEWAY_SHUTDOWN_TIMEOUT"`
+	ShutdownTimeout time.Duration `env:"ACCESS_SHUTDOWN_TIMEOUT"`
 }
 
 type Listen struct {
-	GRPC string `env:"GATEWAY_LISTEN_GRPC"` // ext_authz, called by Envoy
-	HTTP string `env:"GATEWAY_LISTEN_HTTP"` // API key endpoints, reached only through Envoy
+	GRPC string `env:"ACCESS_LISTEN_GRPC"` // ext_authz, called by Envoy
+	HTTP string `env:"ACCESS_LISTEN_HTTP"` // API key endpoints, reached only through Envoy
 }
 
 type Database struct {
-	URL      string `env:"GATEWAY_DATABASE_URL"`
-	MaxConns int32  `env:"GATEWAY_DATABASE_MAX_CONNS"`
+	URL      string `env:"ACCESS_DATABASE_URL"`
+	MaxConns int32  `env:"ACCESS_DATABASE_MAX_CONNS"`
 }
 
 type Auth struct {
 	// JWT claims holding the OAuth2 client id; the first non-empty one is used.
-	ClientIDClaims []string `env:"GATEWAY_AUTH_CLIENT_ID_CLAIMS"`
+	ClientIDClaims []string `env:"ACCESS_AUTH_CLIENT_ID_CLAIMS"`
 	// Give users without a bucket mapping a personal bucket on first use.
 	// When false, they are refused with 403.
-	AutoCreateBuckets bool `env:"GATEWAY_AUTH_AUTO_CREATE_BUCKETS"`
+	AutoCreateBuckets bool `env:"ACCESS_AUTH_AUTO_CREATE_BUCKETS"`
 }
 
 type Cache struct {
 	// How long identities, API key lookups and limits are cached. Revoked keys
 	// and changed limits take effect within this time.
-	TTL            time.Duration `env:"GATEWAY_CACHE_TTL"`
-	MaxPrincipals  int           `env:"GATEWAY_CACHE_MAX_PRINCIPALS"`
-	MaxModelLimits int           `env:"GATEWAY_CACHE_MAX_MODEL_LIMITS"`
+	TTL            time.Duration `env:"ACCESS_CACHE_TTL"`
+	MaxPrincipals  int           `env:"ACCESS_CACHE_MAX_PRINCIPALS"`
+	MaxModelLimits int           `env:"ACCESS_CACHE_MAX_MODEL_LIMITS"`
 }
 
 // Default is used for every variable that is not set.
@@ -67,7 +67,7 @@ func Default() Config {
 
 // Load reads the settings from the environment and returns the names of the
 // variables that were set. Empty variables are ignored. Lists are comma-separated:
-// GATEWAY_AUTH_CLIENT_ID_CLAIMS=client_id,azp.
+// ACCESS_AUTH_CLIENT_ID_CLAIMS=client_id,azp.
 func Load() (Config, []string, error) {
 	return load(os.LookupEnv)
 }
@@ -160,25 +160,25 @@ func setValue(v reflect.Value, s string) error {
 func (c Config) validate() error {
 	var errs []error
 	if c.Listen.GRPC == "" || c.Listen.HTTP == "" {
-		errs = append(errs, errors.New("GATEWAY_LISTEN_GRPC and GATEWAY_LISTEN_HTTP must not be empty"))
+		errs = append(errs, errors.New("ACCESS_LISTEN_GRPC and ACCESS_LISTEN_HTTP must not be empty"))
 	}
 	if c.Database.URL == "" {
-		errs = append(errs, errors.New("GATEWAY_DATABASE_URL is required"))
+		errs = append(errs, errors.New("ACCESS_DATABASE_URL is required"))
 	}
 	if c.Database.MaxConns < 1 {
-		errs = append(errs, errors.New("GATEWAY_DATABASE_MAX_CONNS must be at least 1"))
+		errs = append(errs, errors.New("ACCESS_DATABASE_MAX_CONNS must be at least 1"))
 	}
 	if len(c.Auth.ClientIDClaims) == 0 {
-		errs = append(errs, errors.New("GATEWAY_AUTH_CLIENT_ID_CLAIMS needs at least one claim"))
+		errs = append(errs, errors.New("ACCESS_AUTH_CLIENT_ID_CLAIMS needs at least one claim"))
 	}
 	if c.Cache.TTL <= 0 {
-		errs = append(errs, errors.New("GATEWAY_CACHE_TTL must be positive"))
+		errs = append(errs, errors.New("ACCESS_CACHE_TTL must be positive"))
 	}
 	if c.Cache.MaxPrincipals < 1 || c.Cache.MaxModelLimits < 1 {
-		errs = append(errs, errors.New("GATEWAY_CACHE_MAX_PRINCIPALS and GATEWAY_CACHE_MAX_MODEL_LIMITS must be at least 1"))
+		errs = append(errs, errors.New("ACCESS_CACHE_MAX_PRINCIPALS and ACCESS_CACHE_MAX_MODEL_LIMITS must be at least 1"))
 	}
 	if c.ShutdownTimeout <= 0 {
-		errs = append(errs, errors.New("GATEWAY_SHUTDOWN_TIMEOUT must be positive"))
+		errs = append(errs, errors.New("ACCESS_SHUTDOWN_TIMEOUT must be positive"))
 	}
 	return errors.Join(errs...)
 }
