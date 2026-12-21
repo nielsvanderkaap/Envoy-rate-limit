@@ -100,8 +100,9 @@ All settings come from `ACCESS_*` environment variables. [`llm-access/.env.examp
 | Variable | Default | |
 |---|---|---|
 | `ACCESS_LISTEN_GRPC` / `ACCESS_LISTEN_HTTP` | `:9001` / `:8080` | ext_authz / API key endpoints |
-| `ACCESS_DATABASE_URL` | required | PostgreSQL connection URL, including the password |
+| `ACCESS_DATABASE_URL` | required | PostgreSQL connection URL, including the password (none with Entra auth) |
 | `ACCESS_DATABASE_MAX_CONNS` | `10` | connection pool size |
+| `ACCESS_DATABASE_ENTRA_AUTH` | `false` | sign in to Azure Database for PostgreSQL with a Microsoft Entra token for the app's managed identity instead of a password |
 | `ACCESS_AUTH_CLIENT_ID_CLAIMS` | `client_id,azp` | first non-empty claim is the client application |
 | `ACCESS_AUTH_AUTO_CREATE_BUCKETS` | `true` | personal bucket for unmapped users; `false` → 403 |
 | `ACCESS_CACHE_TTL` | `30s` | identities, key lookups and limits |
@@ -163,18 +164,31 @@ For a service principal or workload identity instead of a managed identity, chan
 
 **Delivery:** the records are not persisted on the way. Envoy buffers them in memory and drops them if the collector can't be reached. The `access_logs.open_telemetry_access_log.logs_dropped` stat counts the dropped ones. The collector retries towards Azure for up to 10 minutes from an in-memory queue, so records are lost if it restarts during an outage.
 
+## Deploy to Azure
+
+[`infra/`](infra/) is a Bicep project built from Azure Verified Modules. It deploys:
+- **Container Apps:** Envoy and llm-access, plus a manually triggered **db-init** job that prepares the database.
+- **Data stores:** Azure Cache for Redis (Basic) and Azure Database for PostgreSQL, both behind private endpoints.
+- **Identity:** Microsoft Entra ID as the identity provider. Workloads use system-assigned managed identities, and PostgreSQL accepts Entra sign-ins only.
+
+`infra/deploy.sh <resource-group>` builds the images and deploys. See [`infra/README.md`](infra/README.md).
+
 ## Files
 
 - `envoy/envoy.yaml`: filters, routes and the three rate limit rules.
+- `envoy/envoy.azure.yaml`: the same for Azure (Entra ID, Container Apps addresses); keep it in step with `envoy.yaml`.
 - `envoy/Dockerfile`, `envoy/start.sh`: the Envoy image with the rate limit server added.
 - `envoy/ratelimit/llm.yaml`: rate limit server domain (no descriptors), built into the image.
-- `otel-collector/`: OpenTelemetry Collector configuration for the access logs (local and Azure).
+- `otel-collector/`: OpenTelemetry Collector configuration for the access logs (local, Azure Monitor, console).
+- `infra/`: Bicep deployment to Azure and `deploy.sh`.
+- `db-init/`: the init job's image: creates the database and roles, applies the migrations.
 - `bruno/`: Bruno collection with test requests.
 - `llm-access/migrations/001_schema.sql`: configuration tables.
 - `llm-access/internal/authz`: ext_authz (JWT claims or API key → bucket, model check, limit metadata).
 - `llm-access/internal/apikeys`: API key endpoints.
 - `llm-access/internal/store`: all SQL.
 - `llm-access/internal/config`: reads the `ACCESS_*` environment variables.
+- `llm-access/internal/entra`: Microsoft Entra token as the PostgreSQL password.
 - `llm-access/.env.example`: every variable with its default.
 - `llm-access/testing/`: fake IdP, fake LLM, example `seed.sql` and `e2e.sh`.
 

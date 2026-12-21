@@ -1,0 +1,330 @@
+# Request path:
+#   jwt_authn         validates OAuth2 access tokens (skipped for API keys)
+#   json_to_metadata  reads "model" from the JSON request body
+#   ext_authz         llm-access: JWT claims or API key -> bucket; checks the model;
+#                     returns the limits for (client app, model) as metadata
+#   sse_to_metadata   reads usage.total_tokens from the last SSE event of the response
+#   ratelimit         stock envoyproxy/ratelimit server: counts per (bucket, model, month) in Redis,
+#                     using the limits from ext_authz as limit overrides
+#
+# Azure variant of envoy.yaml, used by infra/ (Azure Container Apps). Keep the two
+# in sync: only the __PLACEHOLDERS__ filled in by infra/main.bicep and the clusters
+# differ:
+#   - jwt_authn trusts Microsoft Entra ID (v2.0 access tokens of the gateway's app
+#     registration) instead of fake-idp.
+#   - llm-access is reached on its internal Container Apps FQDN (TCP ingress).
+#   - the OpenTelemetry Collector runs as a sidecar in the same replica (127.0.0.1).
+#   - the LLM backend is configurable, with optional TLS and an optional
+#     credential header (value from the UPSTREAM_AUTH environment variable).
+#   - the admin interface listens on 127.0.0.1 only.
+admin:
+  address:
+    socket_address: { address: 127.0.0.1, port_value: 9901 }
+
+static_resources:
+  listeners:
+  - name: llm
+    address:
+      socket_address: { address: 0.0.0.0, port_value: 10000 }
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: llm
+          stream_idle_timeout: 300s
+          access_log:
+          - name: envoy.access_loggers.stdout
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+              log_format:
+                text_format_source:
+                  inline_string: "[%START_TIME%] %REQ(:METHOD)% %REQ(:PATH)% status=%RESPONSE_CODE% flags=%RESPONSE_FLAGS% auth=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:auth_method)% app=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:client_app)% sub=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:subject)% key=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:api_key_id)% bucket=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:bucket)% model=%DYNAMIC_METADATA(llm.request:model)% tokens=%DYNAMIC_METADATA(llm.usage:total_tokens)%\n"
+          # One OTLP log record per request, sent to the OpenTelemetry Collector
+          # (cluster otel_collector). Written when the request completes, so a
+          # streamed response's token usage is included. The record's timestamp is
+          # the request start time. Values that are not available (for example no
+          # API key on an OAuth2 call, or no identity on a request refused before
+          # ext_authz) are left out or empty.
+          - name: envoy.access_loggers.open_telemetry
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.access_loggers.open_telemetry.v3.OpenTelemetryAccessLogConfig
+              log_name: llm_gateway_requests
+              grpc_service:
+                envoy_grpc: { cluster_name: otel_collector }
+                timeout: 2s
+              resource_attributes:
+                values:
+                - key: service.name
+                  value: { string_value: llm-gateway }
+              body:
+                string_value: "%REQ(:METHOD)% %REQ(:PATH)% %RESPONSE_CODE%"
+              attributes:
+                values:
+                # time: the request start; the record timestamp carries it too.
+                - key: request.start_time
+                  value: { string_value: "%START_TIME(%Y-%m-%dT%H:%M:%S.%3fZ)%" }
+                - key: request.duration_ms
+                  value: { string_value: "%DURATION%" }
+                # client: the OAuth2 client application, and the caller's address.
+                - key: client.app_id
+                  value: { string_value: "%DYNAMIC_METADATA(envoy.filters.http.ext_authz:client_app)%" }
+                - key: client.address
+                  value: { string_value: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%" }
+                # user: the sub claim (for an API key: the sub of the user who created it).
+                - key: user.sub
+                  value: { string_value: "%DYNAMIC_METADATA(envoy.filters.http.ext_authz:subject)%" }
+                - key: auth.method
+                  value: { string_value: "%DYNAMIC_METADATA(envoy.filters.http.ext_authz:auth_method)%" }
+                # api-key: the key's ID (api_keys.id), never the key itself.
+                - key: api_key.id
+                  value: { string_value: "%DYNAMIC_METADATA(envoy.filters.http.ext_authz:api_key_id)%" }
+                - key: bucket.id
+                  value: { string_value: "%DYNAMIC_METADATA(envoy.filters.http.ext_authz:bucket)%" }
+                - key: gen_ai.request.model
+                  value: { string_value: "%DYNAMIC_METADATA(llm.request:model)%" }
+                # consumed tokens: usage.total_tokens from the last SSE event.
+                - key: gen_ai.usage.total_tokens
+                  value: { string_value: "%DYNAMIC_METADATA(llm.usage:total_tokens)%" }
+                - key: http.request.method
+                  value: { string_value: "%REQ(:METHOD)%" }
+                - key: url.path
+                  value: { string_value: "%REQ(:PATH)%" }
+                - key: http.response.status_code
+                  value: { string_value: "%RESPONSE_CODE%" }
+                - key: envoy.response_flags
+                  value: { string_value: "%RESPONSE_FLAGS%" }
+                - key: request.id
+                  value: { string_value: "%REQ(X-REQUEST-ID)%" }
+
+          route_config:
+            name: llm
+            virtual_hosts:
+            - name: llm
+              domains: ["*"]
+              routes:
+              # Self-service API keys: OAuth2 only, no rate limit.
+              - match: { prefix: "/v1/api-keys" }
+                route: { cluster: llm_access_http, timeout: 5s }
+                typed_per_filter_config:
+                  envoy.filters.http.ext_authz:
+                    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                    check_settings:
+                      context_extensions: { route: keys }
+
+              # LLM API.
+              - match: { prefix: "/v1/" }
+                route:
+                  cluster: llm_upstream
+                  timeout: 0s                      # streams can run long
+                  host_rewrite_literal: "__LLM_BACKEND_HOST__"
+                # Backend credentials (infra parameter upstreamAuthHeaderName); the
+                # value comes from the UPSTREAM_AUTH environment variable (Key Vault).
+                request_headers_to_add: [__UPSTREAM_AUTH_HEADER__]
+                typed_per_filter_config:
+                  envoy.filters.http.ratelimit:
+                    "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimitPerRoute
+                    # All limits are per calendar month. Each descriptor is
+                    #   bucket=<bucket> model=<model or *> limit=<requests_month|tokens_month>
+                    # and carries the monthly limit from ext_authz metadata as a limit
+                    # override (rl_limit.<slot>, unit MONTH). ext_authz only sets
+                    # rl_slot.<slot> for configured limits; without it the descriptor
+                    # isn't generated. The rate limit server keys its counter on the
+                    # descriptor + month.
+                    rate_limits:
+                    # Requests: 1 hit, enforced before the request goes upstream.
+                    - actions:
+                      - &bucket { metadata: { descriptor_key: bucket, metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: bucket } ] } } }
+                      - &model  { metadata: { descriptor_key: model,  metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: model } ] } } }
+                      - { metadata: { descriptor_key: limit, metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: rl_slot }, { key: requests_month } ] } } }
+                      limit: { dynamic_metadata: { metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: rl_limit }, { key: requests_month } ] } } }
+
+                    # Tokens, check: 0 hits, passes while the counter is not over the limit.
+                    - actions:
+                      - *bucket
+                      - *model
+                      - &tokens_slot { metadata: { descriptor_key: limit, metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: rl_slot }, { key: tokens_month } ] } } }
+                      limit: &tokens_limit { dynamic_metadata: { metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: rl_limit }, { key: tokens_month } ] } } }
+                      hits_addend: { number: 0 }
+
+                    # Tokens, charge: when the stream completes, add usage.total_tokens from
+                    # the last SSE event to the same counter. Fire-and-forget.
+                    - apply_on_stream_done: true
+                      actions:
+                      - *bucket
+                      - *model
+                      - *tokens_slot
+                      limit: *tokens_limit
+                      hits_addend: { format: "%DYNAMIC_METADATA(llm.usage:total_tokens)%" }
+
+          http_filters:
+          - name: envoy.filters.http.jwt_authn
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication
+              providers:
+                idp:
+                  # Microsoft Entra ID, v2.0 access tokens of the gateway's app registration.
+                  issuer: "__JWT_ISSUER__"
+                  audiences: [__JWT_AUDIENCES__]
+                  remote_jwks:
+                    http_uri:
+                      uri: "__JWKS_URI__"
+                      cluster: idp
+                      timeout: 2s
+                    cache_duration: 300s
+                    async_fetch: {}
+                  payload_in_metadata: jwt_payload          # read by ext_authz
+              rules:
+              # Key management needs a valid access token.
+              - match: { prefix: "/v1/api-keys" }
+                requires: { provider_name: idp }
+              # "Authorization: Bearer GW_..." is an API key: no JWT check, ext_authz
+              # validates it. API keys are only accepted in this header.
+              - match:
+                  prefix: "/v1/"
+                  headers:
+                  - name: authorization
+                    string_match:
+                      safe_regex: { regex: "[Bb][Ee][Aa][Rr][Ee][Rr] +GW_.*" }
+              # Otherwise a bearer token must be a valid JWT. No Authorization header at
+              # all is left to ext_authz, which rejects it with 401.
+              - match: { prefix: "/v1/" }
+                requires:
+                  requires_any:
+                    requirements:
+                    - provider_name: idp
+                    - allow_missing: {}
+
+          - name: envoy.filters.http.json_to_metadata
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.json_to_metadata.v3.JsonToMetadata
+              request_rules:
+                rules:
+                - selectors: [ { key: model } ]
+                  on_present: { metadata_namespace: llm.request, key: model, type: STRING }
+
+          - name: envoy.filters.http.ext_authz
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+              transport_api_version: V3
+              grpc_service:
+                envoy_grpc: { cluster_name: llm_access_grpc }
+                timeout: 0.5s
+              failure_mode_allow: false
+              status_on_error: { code: ServiceUnavailable }
+              metadata_context_namespaces: [ envoy.filters.http.jwt_authn, llm.request ]
+
+          - name: envoy.filters.http.sse_to_metadata
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.sse_to_metadata.v3.SseToMetadata
+              response_rules:
+                max_event_size: 8192
+                content_parser:
+                  name: envoy.content_parsers.json
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.content_parsers.json.v3.JsonContentParser
+                    rules:
+                    - rule:
+                        selectors: [ { key: usage }, { key: total_tokens } ]
+                        on_present: { metadata_namespace: llm.usage, key: total_tokens, type: NUMBER }
+
+          - name: envoy.filters.http.ratelimit
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimit
+              domain: llm
+              timeout: 0.5s
+              failure_mode_deny: false             # rate limit server down -> allow
+              enable_x_ratelimit_headers: DRAFT_VERSION_03
+              rate_limit_service:
+                transport_api_version: V3
+                grpc_service:
+                  envoy_grpc: { cluster_name: ratelimit }
+
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+
+  clusters:
+  # The LLM backend. transport_socket is TLS (with SNI and certificate checks) or
+  # plain TCP, per the infra parameter llmBackendTls.
+  - name: llm_upstream
+    type: LOGICAL_DNS
+    dns_lookup_family: V4_PREFERRED
+    connect_timeout: 2s
+    transport_socket: __LLM_BACKEND_TRANSPORT_SOCKET__
+    load_assignment:
+      cluster_name: llm_upstream
+      endpoints:
+      - lb_endpoints:
+        - endpoint: { address: { socket_address: { address: "__LLM_BACKEND_HOST__", port_value: __LLM_BACKEND_PORT__ } } }
+
+  - name: llm_access_grpc
+    type: STRICT_DNS
+    connect_timeout: 1s
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        explicit_http_config: { http2_protocol_options: {} }
+    load_assignment:
+      cluster_name: llm_access_grpc
+      endpoints:
+      - lb_endpoints:
+        - endpoint: { address: { socket_address: { address: "__LLM_ACCESS_HOST__", port_value: 9001 } } }
+
+  # The rate limit server runs in the same container (see Dockerfile / start.sh).
+  - name: ratelimit
+    type: STATIC
+    connect_timeout: 1s
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        explicit_http_config: { http2_protocol_options: {} }
+    load_assignment:
+      cluster_name: ratelimit
+      endpoints:
+      - lb_endpoints:
+        - endpoint: { address: { socket_address: { address: 127.0.0.1, port_value: 8081 } } }
+
+  - name: llm_access_http
+    type: STRICT_DNS
+    connect_timeout: 1s
+    load_assignment:
+      cluster_name: llm_access_http
+      endpoints:
+      - lb_endpoints:
+        - endpoint: { address: { socket_address: { address: "__LLM_ACCESS_HOST__", port_value: 8080 } } }
+
+  # OpenTelemetry Collector, OTLP/gRPC: a sidecar container in the same replica.
+  - name: otel_collector
+    type: STATIC
+    connect_timeout: 2s
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        explicit_http_config: { http2_protocol_options: {} }
+    load_assignment:
+      cluster_name: otel_collector
+      endpoints:
+      - lb_endpoints:
+        - endpoint: { address: { socket_address: { address: 127.0.0.1, port_value: 4317 } } }
+
+  # Microsoft Entra ID, for the signing keys (JWKS).
+  - name: idp
+    type: LOGICAL_DNS
+    dns_lookup_family: V4_PREFERRED
+    connect_timeout: 2s
+    transport_socket:
+      name: envoy.transport_sockets.tls
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+        sni: "__JWKS_HOST__"
+        common_tls_context:
+          validation_context:
+            trusted_ca: { filename: /etc/ssl/certs/ca-certificates.crt }
+            match_typed_subject_alt_names:
+            - { san_type: DNS, matcher: { exact: "__JWKS_HOST__" } }
+    load_assignment:
+      cluster_name: idp
+      endpoints:
+      - lb_endpoints:
+        - endpoint: { address: { socket_address: { address: "__JWKS_HOST__", port_value: 443 } } }

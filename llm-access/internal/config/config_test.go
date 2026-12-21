@@ -36,6 +36,7 @@ func TestEverySettingFromEnvironment(t *testing.T) {
 		"ACCESS_LISTEN_HTTP":              ":7001",
 		"ACCESS_DATABASE_URL":             "postgres://db/gw",
 		"ACCESS_DATABASE_MAX_CONNS":       "25",
+		"ACCESS_DATABASE_ENTRA_AUTH":      "true",
 		"ACCESS_AUTH_CLIENT_ID_CLAIMS":    " azp , appid ,",
 		"ACCESS_AUTH_AUTO_CREATE_BUCKETS": "false",
 		"ACCESS_CACHE_TTL":                "2s",
@@ -48,7 +49,7 @@ func TestEverySettingFromEnvironment(t *testing.T) {
 	}
 	want := Config{
 		Listen:          Listen{GRPC: ":7000", HTTP: ":7001"},
-		Database:        Database{URL: "postgres://db/gw", MaxConns: 25},
+		Database:        Database{URL: "postgres://db/gw", MaxConns: 25, EntraAuth: true},
 		Auth:            Auth{ClientIDClaims: []string{"azp", "appid"}, AutoCreateBuckets: false},
 		Cache:           Cache{TTL: 2 * time.Second, MaxPrincipals: 10, MaxModelLimits: 20},
 		ShutdownTimeout: time.Minute,
@@ -77,7 +78,7 @@ func TestEmptyVariablesAreIgnored(t *testing.T) {
 func TestEnvNames(t *testing.T) {
 	want := []string{
 		"ACCESS_LISTEN_GRPC", "ACCESS_LISTEN_HTTP",
-		"ACCESS_DATABASE_URL", "ACCESS_DATABASE_MAX_CONNS",
+		"ACCESS_DATABASE_URL", "ACCESS_DATABASE_MAX_CONNS", "ACCESS_DATABASE_ENTRA_AUTH",
 		"ACCESS_AUTH_CLIENT_ID_CLAIMS", "ACCESS_AUTH_AUTO_CREATE_BUCKETS",
 		"ACCESS_CACHE_TTL", "ACCESS_CACHE_MAX_PRINCIPALS", "ACCESS_CACHE_MAX_MODEL_LIMITS",
 		"ACCESS_SHUTDOWN_TIMEOUT",

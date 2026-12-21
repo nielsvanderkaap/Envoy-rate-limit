@@ -1,0 +1,28 @@
+# Azure Container Apps without Azure Monitor OTLP ingestion (infra/ parameter
+# otlpLogsEndpoint left empty): receives Envoy's access logs over OTLP/gRPC and
+# writes one line per record to stdout. Container Apps sends stdout to the Log
+# Analytics workspace (table ContainerAppConsoleLogs_CL). Use azure.yaml for
+# structured records in Azure Monitor instead.
+# Run with access-log.yaml as a second --config (see infra/main.bicep).
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+
+exporters:
+  debug:
+    verbosity: normal
+
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, transform/access_log]
+      exporters: [debug]

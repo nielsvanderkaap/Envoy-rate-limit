@@ -29,6 +29,10 @@ type Listen struct {
 type Database struct {
 	URL      string `env:"ACCESS_DATABASE_URL"`
 	MaxConns int32  `env:"ACCESS_DATABASE_MAX_CONNS"`
+	// Sign in with a Microsoft Entra access token instead of a password (Azure
+	// Database for PostgreSQL). The token is for the app's managed identity, or
+	// the Azure CLI's sign-in on a developer machine.
+	EntraAuth bool `env:"ACCESS_DATABASE_ENTRA_AUTH"`
 }
 
 type Auth struct {

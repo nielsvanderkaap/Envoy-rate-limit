@@ -26,6 +26,7 @@ import (
 	"example.com/llm-access/internal/authz"
 	"example.com/llm-access/internal/cache"
 	"example.com/llm-access/internal/config"
+	"example.com/llm-access/internal/entra"
 	"example.com/llm-access/internal/store"
 )
 
@@ -40,6 +41,13 @@ func main() {
 		log.Fatalf("ACCESS_DATABASE_URL: %v", err)
 	}
 	poolCfg.MaxConns = cfg.Database.MaxConns
+	if cfg.Database.EntraAuth {
+		cred, err := entra.DefaultCredential()
+		if err != nil {
+			log.Fatalf("ACCESS_DATABASE_ENTRA_AUTH: %v", err)
+		}
+		entra.UseToken(poolCfg, cred)
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		log.Fatalf("database: %v", err)
