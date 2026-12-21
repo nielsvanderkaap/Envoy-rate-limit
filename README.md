@@ -168,7 +168,7 @@ For a service principal or workload identity instead of a managed identity, chan
 
 [`infra/`](infra/) is a Bicep project built from Azure Verified Modules. It deploys:
 - **Container Apps:** Envoy and llm-access, plus a manually triggered **db-init** job that prepares the database.
-- **Data stores:** Azure Cache for Redis (Basic) and Azure Database for PostgreSQL, both behind private endpoints.
+- **Data stores:** Azure Managed Redis and Azure Database for PostgreSQL, on public endpoints (Redis with an access key over TLS, PostgreSQL with Entra sign-ins only).
 - **LLM backend: model providers.** Two Microsoft Foundry instances, `primary` (`gpt-5.4`, `gpt-5.4-mini`, `gpt-5.4-nano`) and `secondary` (`gpt-5.4-mini`). Clients call `/v1/<provider>/<model>/...`, for example `/v1/secondary/gpt-5.4-mini/chat/completions`. `envoy/envoy.azure.yaml` has a static route per model, grouped by provider. Each model has its own Foundry resource and API key, and its own limits (`secondary/gpt-5.4-mini`).
 - **Identity:** Microsoft Entra ID as the identity provider. Workloads use system-assigned managed identities, and PostgreSQL accepts Entra sign-ins only.
 

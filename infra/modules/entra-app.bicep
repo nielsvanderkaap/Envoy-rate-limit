@@ -15,7 +15,9 @@ param displayName string
 @description('Only callers (users, groups, applications) assigned to the app can get a token for it.')
 param appRoleAssignmentRequired bool
 
-var accessValue = 'Gateway.Access'
+// Scope and app role values must differ: Entra refuses duplicates (DuplicateValue).
+var scopeValue = 'Gateway.Access' // delegated: users
+var roleValue = 'Gateway.Access.All' // application: client credentials
 
 resource app 'Microsoft.Graph/applications@v1.0' = {
   uniqueName: uniqueName
@@ -28,8 +30,8 @@ resource app 'Microsoft.Graph/applications@v1.0' = {
     requestedAccessTokenVersion: 2
     oauth2PermissionScopes: [
       {
-        id: guid(uniqueName, 'scope', accessValue)
-        value: accessValue
+        id: guid(uniqueName, 'scope', scopeValue)
+        value: scopeValue
         type: 'User'
         isEnabled: true
         adminConsentDisplayName: 'Use the LLM gateway'
@@ -41,8 +43,8 @@ resource app 'Microsoft.Graph/applications@v1.0' = {
   }
   appRoles: [
     {
-      id: guid(uniqueName, 'role', accessValue)
-      value: accessValue
+      id: guid(uniqueName, 'role', roleValue)
+      value: roleValue
       allowedMemberTypes: ['Application']
       isEnabled: true
       displayName: 'Use the LLM gateway'

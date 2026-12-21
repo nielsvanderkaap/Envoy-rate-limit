@@ -1,12 +1,13 @@
 // LLM gateway on Azure: Envoy (with the rate limit server) and llm-access on Azure
-// Container Apps, Azure Cache for Redis (Basic) for the counters, Azure Database
-// for PostgreSQL for the configuration, and Microsoft Entra ID as the identity
-// provider. Every Azure resource is an Azure Verified Module (AVM). Workloads use
-// system-assigned managed identities only.
+// Container Apps, Azure Managed Redis for the counters, Azure Database for
+// PostgreSQL for the configuration, and Microsoft Entra ID as the identity
+// provider. Every Azure resource is an Azure Verified Module (AVM), except the
+// Key Vault secret with the Redis key. Workloads use system-assigned managed
+// identities only.
 //
 // Stages, run by deploy.sh:
-//   deployApps=false  network, registry, Key Vault, Redis, PostgreSQL, Log
-//                     Analytics, Container Apps environment, Entra app
+//   deployApps=false  registry, Key Vault, Redis, PostgreSQL, Log Analytics,
+//                     Container Apps environment, Entra app
 //   deployApps=true   the same, plus the Envoy and llm-access container apps, the
 //                     db-init job and their role assignments; needs the images in
 //                     the registry (imageTag). New apps first go through a
@@ -86,10 +87,6 @@ param llmProviders llmProviderType[] = [
 @description('Region of the Foundry resources; the models must be available there.')
 param foundryLocation string = location
 
-@description('Public network access to Foundry. Disabled: only through the private endpoints (the Foundry portal\'s playground then needs network access too).')
-@allowed(['Enabled', 'Disabled'])
-param foundryPublicNetworkAccess string = 'Disabled'
-
 type llmProviderType = {
   @description('Provider name: lower-case letters, digits and "-". In the path (/v1/<provider>/...), resource and secret names, and the name of its Envoy file (envoy/envoy.azure.yaml).')
   name: string
@@ -119,6 +116,9 @@ param cacheTtl string = '30s'
 
 // Sizing ----------------------------------------------------------------------
 
+@description('Region of PostgreSQL. Some regions don\'t accept new flexible servers for every subscription (the error then lists no versions); check with: az postgres flexible-server list-skus --location <region>.')
+param postgresLocation string = location
+
 @description('PostgreSQL compute size.')
 param postgresSkuName string = 'Standard_B1ms'
 
@@ -132,10 +132,11 @@ param postgresVersion string = '17'
 @description('PostgreSQL storage in GB.')
 param postgresStorageSizeGB int = 32
 
-@description('Azure Cache for Redis Basic size: 0 (C0, 250 MB) to 6 (C6, 53 GB).')
-@minValue(0)
-@maxValue(6)
-param redisCapacity int = 0
+@description('Azure Managed Redis SKU, for example Balanced_B0 (0.5 GB), Balanced_B1 (1 GB) or MemoryOptimized_M10.')
+param redisSkuName string = 'Balanced_B0'
+
+@description('Azure Managed Redis high availability (a replica, and the SLA). Without it the counters are lost when the node restarts, which resets the month\'s budgets.')
+param redisHighAvailability bool = true
 
 @description('Envoy replicas.')
 param envoyMinReplicas int = 1
@@ -145,17 +146,11 @@ param envoyMaxReplicas int = 5
 param llmAccessMinReplicas int = 1
 param llmAccessMaxReplicas int = 5
 
-@description('Spread the Container Apps environment over availability zones.')
-param zoneRedundant bool = false
-
 @description('Key Vault purge protection. A purge-protected vault blocks its name for 90 days after deletion.')
 param keyVaultPurgeProtection bool = true
 
 @description('Days of logs kept in Log Analytics.')
 param logRetentionDays int = 30
-
-@description('Address space of the virtual network: a /23 for Container Apps and a /24 for private endpoints are taken from it.')
-param vnetAddressPrefix string = '10.40.0.0/16'
 
 // Access logs (OpenTelemetry) --------------------------------------------------
 
@@ -173,10 +168,9 @@ var suffix = uniqueString(subscription().id, resourceGroup().id, environmentName
 var base = '${namePrefix}-${environmentName}'
 var names = {
   logAnalytics: 'log-${base}'
-  vnet: 'vnet-${base}'
   registry: take('cr${namePrefix}${environmentName}${suffix}', 50)
   keyVault: take('kv${namePrefix}${environmentName}${suffix}', 24)
-  redis: 'redis-${base}-${take(suffix, 6)}'
+  redis: 'amr-${base}-${take(suffix, 6)}'
   postgres: 'psql-${base}-${take(suffix, 6)}'
   environment: 'cae-${base}'
   envoyApp: 'ca-${base}-envoy'
@@ -210,7 +204,7 @@ var llmModels = map(providerModels, m => {
 })
 
 // ---------------------------------------------------------------------------
-// Monitoring and network
+// Monitoring
 // ---------------------------------------------------------------------------
 
 module logAnalytics 'br/public:avm/res/operational-insights/workspace:0.16.2' = {
@@ -222,62 +216,6 @@ module logAnalytics 'br/public:avm/res/operational-insights/workspace:0.16.2' = 
     dataRetention: logRetentionDays
   }
 }
-
-module vnet 'br/public:avm/res/network/virtual-network:0.11.0' = {
-  name: 'vnet'
-  params: {
-    name: names.vnet
-    location: location
-    tags: tags
-    addressPrefixes: [vnetAddressPrefix]
-    subnets: [
-      {
-        // Container Apps environment (workload profiles): delegated, /23.
-        name: 'snet-container-apps'
-        addressPrefix: cidrSubnet(vnetAddressPrefix, 23, 0)
-        delegation: 'Microsoft.App/environments'
-      }
-      {
-        // Private endpoints of PostgreSQL, Redis, Key Vault and Foundry.
-        name: 'snet-private-endpoints'
-        addressPrefix: cidrSubnet(vnetAddressPrefix, 24, 2)
-      }
-    ]
-  }
-}
-
-var containerAppsSubnetId = vnet.outputs.subnetResourceIds[0]
-var privateEndpointSubnetId = vnet.outputs.subnetResourceIds[1]
-
-// In this order: the indexes are used below. The last three are Foundry's.
-var privateDnsZoneNames = [
-  'privatelink.vaultcore.azure.net'
-  'privatelink.postgres.database.azure.com'
-  'privatelink.redis.cache.windows.net'
-  'privatelink.cognitiveservices.azure.com'
-  'privatelink.openai.azure.com'
-  'privatelink.services.ai.azure.com'
-]
-
-module privateDnsZones 'br/public:avm/res/network/private-dns-zone:0.8.1' = [
-  for zone in privateDnsZoneNames: {
-    name: 'dns-${replace(zone, '.', '-')}'
-    params: {
-      name: zone
-      tags: tags
-      virtualNetworkLinks: [
-        {
-          virtualNetworkResourceId: vnet.outputs.resourceId
-          registrationEnabled: false
-        }
-      ]
-    }
-  }
-]
-
-var dnsZoneKeyVaultId = privateDnsZones[0].outputs.resourceId
-var dnsZonePostgresId = privateDnsZones[1].outputs.resourceId
-var dnsZoneRedisId = privateDnsZones[2].outputs.resourceId
 
 // ---------------------------------------------------------------------------
 // Microsoft Entra ID: the gateway's app registration
@@ -307,13 +245,14 @@ module registry 'br/public:avm/res/container-registry/registry:0.13.3' = {
     tags: tags
     acrSku: 'Basic'
     acrAdminUserEnabled: false
-    publicNetworkAccess: 'Enabled'
+    // No publicNetworkAccess: Basic is always public, and with it set the module adds
+    // a network rule set (default action Deny), which Basic doesn't support.
     zoneRedundancy: 'Disabled'
   }
 }
 
-// Secrets for Envoy: the Redis access key and the models' API keys (exported by the
-// Redis and Foundry modules). Reached through a private endpoint only.
+// Secrets for Envoy: the Redis access key (redisKeySecret below) and the models'
+// API keys (exported by the Foundry modules). Public endpoint; access through Azure RBAC.
 module keyVault 'br/public:avm/res/key-vault/vault:0.15.0' = {
   name: 'keyVault'
   params: {
@@ -326,48 +265,54 @@ module keyVault 'br/public:avm/res/key-vault/vault:0.15.0' = {
     enableVaultForDeployment: false
     enableVaultForDiskEncryption: false
     enableVaultForTemplateDeployment: false
-    publicNetworkAccess: 'Disabled'
-    networkAcls: { bypass: 'AzureServices', defaultAction: 'Deny' }
-    privateEndpoints: [
-      {
-        subnetResourceId: privateEndpointSubnetId
-        privateDnsZoneGroup: { privateDnsZoneGroupConfigs: [{ privateDnsZoneResourceId: dnsZoneKeyVaultId }] }
-      }
-    ]
+    publicNetworkAccess: 'Enabled'
+    networkAcls: { bypass: 'AzureServices', defaultAction: 'Allow' }
   }
 }
 
 // ---------------------------------------------------------------------------
-// Azure Cache for Redis (Basic): the rate limit counters
+// Azure Managed Redis: the rate limit counters
 // ---------------------------------------------------------------------------
 
 // The rate limit server signs in with the access key (it has no Entra support),
-// over TLS on port 6380. The key goes to Key Vault, not into the template outputs.
-module redis 'br/public:avm/res/cache/redis:0.18.1' = {
+// over TLS on port 10000. Enterprise clustering gives one endpoint that behaves
+// like a single Redis server (REDIS_TYPE=single). The key goes to Key Vault, not
+// into the template outputs.
+module redis 'br/public:avm/res/cache/redis-enterprise:0.6.0' = {
   name: 'redis'
   params: {
     name: names.redis
     location: location
     tags: tags
-    skuName: 'Basic'
-    capacity: redisCapacity
-    redisVersion: '6'
-    enableNonSslPort: false
+    skuName: redisSkuName
+    highAvailability: redisHighAvailability ? 'Enabled' : 'Disabled'
     minimumTlsVersion: '1.2'
-    disableAccessKeyAuthentication: false
-    publicNetworkAccess: 'Disabled'
-    availabilityZones: []
-    privateEndpoints: [
-      {
-        subnetResourceId: privateEndpointSubnetId
-        privateDnsZoneGroup: { privateDnsZoneGroupConfigs: [{ privateDnsZoneResourceId: dnsZoneRedisId }] }
-      }
-    ]
-    secretsExportConfiguration: {
-      keyVaultResourceId: keyVault.outputs.resourceId
-      primaryAccessKeyName: redisKeySecretName
+    publicNetworkAccess: 'Enabled'
+    database: {
+      clusteringPolicy: 'EnterpriseCluster'
+      clientProtocol: 'Encrypted'
+      port: 10000
+      accessKeysAuthentication: 'Enabled'
     }
   }
+}
+
+// The module has no Key Vault export: read the database's key here and store it.
+resource redisDatabase 'Microsoft.Cache/redisEnterprise/databases@2025-07-01' existing = {
+  name: '${names.redis}/default'
+}
+
+resource keyVaultResource 'Microsoft.KeyVault/vaults@2024-11-01' existing = {
+  name: names.keyVault
+}
+
+resource redisKeySecret 'Microsoft.KeyVault/vaults/secrets@2024-11-01' = {
+  parent: keyVaultResource
+  name: redisKeySecretName
+  properties: {
+    value: redisDatabase.listKeys().primaryKey
+  }
+  dependsOn: [keyVault, redis]
 }
 
 // ---------------------------------------------------------------------------
@@ -381,7 +326,7 @@ module postgres 'br/public:avm/res/db-for-postgre-sql/flexible-server:0.16.2' = 
   name: 'postgres'
   params: {
     name: names.postgres
-    location: location
+    location: postgresLocation
     tags: tags
     skuName: postgresSkuName
     tier: postgresTier
@@ -407,12 +352,11 @@ module postgres 'br/public:avm/res/db-for-postgre-sql/flexible-server:0.16.2' = 
         : [],
       postgresEntraAdmins
     )
-    publicNetworkAccess: 'Disabled'
-    privateEndpoints: [
-      {
-        subnetResourceId: privateEndpointSubnetId
-        privateDnsZoneGroup: { privateDnsZoneGroupConfigs: [{ privateDnsZoneResourceId: dnsZonePostgresId }] }
-      }
+    publicNetworkAccess: 'Enabled'
+    // Container Apps (Consumption) has no fixed outbound IPs: allow connections from
+    // Azure. Signing in still needs an Entra token of an administrator or role.
+    firewallRules: [
+      { name: 'AllowAllAzureServicesAndResourcesWithinAzureIps', startIpAddress: '0.0.0.0', endIpAddress: '0.0.0.0' }
     ]
   }
 }
@@ -436,24 +380,8 @@ module foundry 'br/public:avm/res/cognitive-services/account:0.19.3' = [
       customSubDomainName: m.account
       allowProjectManagement: true
       disableLocalAuth: false // API keys: one per model
-      publicNetworkAccess: foundryPublicNetworkAccess
-      networkAcls: {
-        defaultAction: foundryPublicNetworkAccess == 'Enabled' ? 'Allow' : 'Deny'
-        bypass: 'AzureServices'
-      }
-      privateEndpoints: [
-        {
-          location: location // the network's region, which may differ from foundryLocation
-          subnetResourceId: privateEndpointSubnetId
-          privateDnsZoneGroup: {
-            privateDnsZoneGroupConfigs: [
-              { privateDnsZoneResourceId: privateDnsZones[3].outputs.resourceId } // cognitiveservices
-              { privateDnsZoneResourceId: privateDnsZones[4].outputs.resourceId } // openai
-              { privateDnsZoneResourceId: privateDnsZones[5].outputs.resourceId } // services.ai
-            ]
-          }
-        }
-      ]
+      publicNetworkAccess: 'Enabled'
+      networkAcls: { defaultAction: 'Allow', bypass: 'AzureServices' }
       secretsExportConfiguration: {
         keyVaultResourceId: keyVault.outputs.resourceId
         accessKey1Name: m.keySecret
@@ -480,10 +408,9 @@ module containerAppsEnvironment 'br/public:avm/res/app/managed-environment:0.17.
     name: names.environment
     location: location
     tags: tags
-    infrastructureSubnetResourceId: containerAppsSubnetId
     internal: false // Envoy has a public endpoint
     publicNetworkAccess: 'Enabled'
-    zoneRedundant: zoneRedundant
+    zoneRedundant: false // zone redundancy needs a virtual network
     workloadProfiles: [{ name: 'Consumption', workloadProfileType: 'Consumption' }]
     appLogsConfiguration: {
       destination: 'log-analytics'
@@ -588,7 +515,7 @@ var otelExporterConfig = useAzureMonitor
 // in the collector (otel-collector/azure.yaml), sends to Azure Monitor.
 module envoyApp 'br/public:avm/res/app/container-app:0.23.1' = if (deployApps) {
   name: 'envoyApp'
-  dependsOn: [foundry] // the models' API keys must be in Key Vault
+  dependsOn: [foundry, redisKeySecret] // the Redis and models' keys must be in Key Vault
   params: {
     name: names.envoyApp
     location: location
@@ -646,7 +573,7 @@ module envoyApp 'br/public:avm/res/app/container-app:0.23.1' = if (deployApps) {
             env: concat(
               [
                 // Rate limit server (envoyproxy/ratelimit); fixed settings in envoy/Dockerfile.
-                { name: 'REDIS_URL', value: '${redis.outputs.hostName}:${redis.outputs.sslPort}' }
+                { name: 'REDIS_URL', value: '${redis.outputs.hostName}:10000' }
                 { name: 'REDIS_TLS', value: 'true' }
                 { name: 'REDIS_AUTH', secretRef: 'redis-key' }
                 { name: 'LOG_LEVEL', value: 'warn' }
