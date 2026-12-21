@@ -10,11 +10,28 @@ param deployApps = bool(readEnvironmentVariable('DEPLOY_APPS', 'false'))
 param bootstrap = readEnvironmentVariable('BOOTSTRAP', '')
 param imageTag = readEnvironmentVariable('IMAGE_TAG', 'latest')
 
-// LLM backend, for example Azure OpenAI: host myresource.openai.azure.com, header
-// api-key. The credential is stored in Key Vault.
-param llmBackendHost = readEnvironmentVariable('LLM_BACKEND_HOST')
-param upstreamAuthHeaderName = readEnvironmentVariable('UPSTREAM_AUTH_HEADER', '')
-param upstreamAuthValue = readEnvironmentVariable('UPSTREAM_AUTH_VALUE', '')
+// The model providers. A provider is a backend with its own models; clients call
+// /v1/<provider>/<model>/..., for example /v1/secondary/gpt-5.4-mini/chat/completions.
+// Each model gets its own Microsoft Foundry resource and API key, with a deployment
+// named after the model. Envoy's routes are in envoy/envoy.azure.yaml: keep
+// its models the same as here. Check the versions and your quota in the region:
+// https://learn.microsoft.com/azure/foundry/openai/concepts/model-retirements
+param llmProviders = [
+  {
+    name: 'primary'
+    models: [
+      { name: 'gpt-5.4', version: '2026-03-05', skuName: 'GlobalStandard', capacity: 10 }
+      { name: 'gpt-5.4-mini', version: '2026-03-17', skuName: 'GlobalStandard', capacity: 10 }
+      { name: 'gpt-5.4-nano', version: '2026-03-17', skuName: 'GlobalStandard', capacity: 10 }
+    ]
+  }
+  {
+    name: 'secondary'
+    models: [
+      { name: 'gpt-5.4-mini', version: '2026-03-17', skuName: 'GlobalStandard', capacity: 10 }
+    ]
+  }
+]
 
 // Microsoft Entra ID. Leave entraApiAppId empty to create the app registration.
 param entraApiAppId = readEnvironmentVariable('ENTRA_API_APP_ID', '')

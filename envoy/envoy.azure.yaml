@@ -1,22 +1,42 @@
 # Request path:
 #   jwt_authn         validates OAuth2 access tokens (skipped for API keys)
-#   json_to_metadata  reads "model" from the JSON request body
-#   ext_authz         llm-access: JWT claims or API key -> bucket; checks the model;
-#                     returns the limits for (client app, model) as metadata
+#   ext_authz         llm-access: JWT claims or API key -> bucket; checks the model
+#                     (named by the route); returns the limits for (client app, model)
+#                     as metadata
 #   sse_to_metadata   reads usage.total_tokens from the last SSE event of the response
 #   ratelimit         stock envoyproxy/ratelimit server: counts per (bucket, model, month) in Redis,
 #                     using the limits from ext_authz as limit overrides
 #
 # Azure variant of envoy.yaml, used by infra/ (Azure Container Apps). Keep the two
-# in sync: only the __PLACEHOLDERS__ filled in by infra/main.bicep and the clusters
-# differ:
+# in sync. infra/main.bicep fills in the __PLACEHOLDERS__. The differences:
 #   - jwt_authn trusts Microsoft Entra ID (v2.0 access tokens of the gateway's app
 #     registration) instead of fake-idp.
 #   - llm-access is reached on its internal Container Apps FQDN (TCP ingress).
 #   - the OpenTelemetry Collector runs as a sidecar in the same replica (127.0.0.1).
-#   - the LLM backend is configurable, with optional TLS and an optional
-#     credential header (value from the UPSTREAM_AUTH environment variable).
+#   - model providers instead of the single LLM backend, with the provider and the
+#     model in the path (see below). The model is not read from the request body
+#     (no json_to_metadata); the access logs take it from llm-access.
+#   - the rate limits are set once on the virtual host, for all model routes.
 #   - the admin interface listens on 127.0.0.1 only.
+#
+# Model providers. A provider is a backend with its own models, here two Microsoft
+# Foundry instances: primary and secondary. Clients call
+# /v1/<provider>/<model>/<OpenAI API path>, for example
+#   POST /v1/primary/gpt-5.4/chat/completions
+# (an OpenAI SDK gets https://<gateway>/v1/primary/gpt-5.4 as its base URL).
+# Every model has its own Foundry resource and API key, and here a route and a
+# cluster:
+#   - the route matches the path prefix and names the model (primary/gpt-5.4) for
+#     llm-access: its access check, the rate limits and the access logs use that name.
+#   - it goes to the model's Foundry resource, on Foundry's OpenAI v1 API
+#     (/v1/primary/gpt-5.4/... -> /openai/v1/...), with that resource's API key: the
+#     Container App reads it from Key Vault into LLM_KEY_<PROVIDER>_<MODEL>.
+#   - the cluster's host name is filled in by infra/main.bicep
+#     (__HOST_<PROVIDER>_<MODEL>__).
+# The "model" in the request body goes to Foundry unchanged and must be the
+# deployment name (gpt-5.4): each resource has only that one deployment.
+# The models here must be the ones in llmProviders (infra/main.bicepparam). Another
+# model or provider: copy a route and a cluster, change the names, add it there.
 admin:
   address:
     socket_address: { address: 127.0.0.1, port_value: 9901 }
@@ -39,7 +59,7 @@ static_resources:
               "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
               log_format:
                 text_format_source:
-                  inline_string: "[%START_TIME%] %REQ(:METHOD)% %REQ(:PATH)% status=%RESPONSE_CODE% flags=%RESPONSE_FLAGS% auth=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:auth_method)% app=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:client_app)% sub=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:subject)% key=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:api_key_id)% bucket=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:bucket)% model=%DYNAMIC_METADATA(llm.request:model)% tokens=%DYNAMIC_METADATA(llm.usage:total_tokens)%\n"
+                  inline_string: "[%START_TIME%] %REQ(:METHOD)% %REQ(X-ENVOY-ORIGINAL-PATH?:PATH)% status=%RESPONSE_CODE% flags=%RESPONSE_FLAGS% auth=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:auth_method)% app=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:client_app)% sub=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:subject)% key=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:api_key_id)% bucket=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:bucket)% model=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:requested_model)% tokens=%DYNAMIC_METADATA(llm.usage:total_tokens)%\n"
           # One OTLP log record per request, sent to the OpenTelemetry Collector
           # (cluster otel_collector). Written when the request completes, so a
           # streamed response's token usage is included. The record's timestamp is
@@ -58,7 +78,7 @@ static_resources:
                 - key: service.name
                   value: { string_value: llm-gateway }
               body:
-                string_value: "%REQ(:METHOD)% %REQ(:PATH)% %RESPONSE_CODE%"
+                string_value: "%REQ(:METHOD)% %REQ(X-ENVOY-ORIGINAL-PATH?:PATH)% %RESPONSE_CODE%"
               attributes:
                 values:
                 # time: the request start; the record timestamp carries it too.
@@ -82,14 +102,15 @@ static_resources:
                 - key: bucket.id
                   value: { string_value: "%DYNAMIC_METADATA(envoy.filters.http.ext_authz:bucket)%" }
                 - key: gen_ai.request.model
-                  value: { string_value: "%DYNAMIC_METADATA(llm.request:model)%" }
+                  value: { string_value: "%DYNAMIC_METADATA(envoy.filters.http.ext_authz:requested_model)%" }
                 # consumed tokens: usage.total_tokens from the last SSE event.
                 - key: gen_ai.usage.total_tokens
                   value: { string_value: "%DYNAMIC_METADATA(llm.usage:total_tokens)%" }
                 - key: http.request.method
                   value: { string_value: "%REQ(:METHOD)%" }
+                # url.path: as the client sent it (before the rewrite to the provider's path).
                 - key: url.path
-                  value: { string_value: "%REQ(:PATH)%" }
+                  value: { string_value: "%REQ(X-ENVOY-ORIGINAL-PATH?:PATH)%" }
                 - key: http.response.status_code
                   value: { string_value: "%RESPONSE_CODE%" }
                 - key: envoy.response_flags
@@ -102,6 +123,43 @@ static_resources:
             virtual_hosts:
             - name: llm
               domains: ["*"]
+              # Rate limits of every model route (the same as the LLM route in
+              # envoy.yaml). Routes without limits override this with an empty config.
+              typed_per_filter_config:
+                envoy.filters.http.ratelimit:
+                  "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimitPerRoute
+                  # All limits are per calendar month. Each descriptor is
+                  #   bucket=<bucket> model=<model or *> limit=<requests_month|tokens_month>
+                  # and carries the monthly limit from ext_authz metadata as a limit
+                  # override (rl_limit.<slot>, unit MONTH). ext_authz only sets
+                  # rl_slot.<slot> for configured limits; without it the descriptor
+                  # isn't generated. The rate limit server keys its counter on the
+                  # descriptor + month.
+                  rate_limits:
+                  # Requests: 1 hit, enforced before the request goes upstream.
+                  - actions:
+                    - &bucket { metadata: { descriptor_key: bucket, metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: bucket } ] } } }
+                    - &model  { metadata: { descriptor_key: model,  metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: model } ] } } }
+                    - { metadata: { descriptor_key: limit, metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: rl_slot }, { key: requests_month } ] } } }
+                    limit: { dynamic_metadata: { metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: rl_limit }, { key: requests_month } ] } } }
+
+                  # Tokens, check: 0 hits, passes while the counter is not over the limit.
+                  - actions:
+                    - *bucket
+                    - *model
+                    - &tokens_slot { metadata: { descriptor_key: limit, metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: rl_slot }, { key: tokens_month } ] } } }
+                    limit: &tokens_limit { dynamic_metadata: { metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: rl_limit }, { key: tokens_month } ] } } }
+                    hits_addend: { number: 0 }
+
+                  # Tokens, charge: when the stream completes, add usage.total_tokens from
+                  # the last SSE event to the same counter. Fire-and-forget.
+                  - apply_on_stream_done: true
+                    actions:
+                    - *bucket
+                    - *model
+                    - *tokens_slot
+                    limit: *tokens_limit
+                    hits_addend: { format: "%DYNAMIC_METADATA(llm.usage:total_tokens)%" }
               routes:
               # Self-service API keys: OAuth2 only, no rate limit.
               - match: { prefix: "/v1/api-keys" }
@@ -111,51 +169,88 @@ static_resources:
                     "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
                     check_settings:
                       context_extensions: { route: keys }
-
-              # LLM API.
-              - match: { prefix: "/v1/" }
-                route:
-                  cluster: llm_upstream
-                  timeout: 0s                      # streams can run long
-                  host_rewrite_literal: "__LLM_BACKEND_HOST__"
-                # Backend credentials (infra parameter upstreamAuthHeaderName); the
-                # value comes from the UPSTREAM_AUTH environment variable (Key Vault).
-                request_headers_to_add: [__UPSTREAM_AUTH_HEADER__]
-                typed_per_filter_config:
-                  envoy.filters.http.ratelimit:
+                  envoy.filters.http.ratelimit: &no_rate_limit
                     "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimitPerRoute
-                    # All limits are per calendar month. Each descriptor is
-                    #   bucket=<bucket> model=<model or *> limit=<requests_month|tokens_month>
-                    # and carries the monthly limit from ext_authz metadata as a limit
-                    # override (rl_limit.<slot>, unit MONTH). ext_authz only sets
-                    # rl_slot.<slot> for configured limits; without it the descriptor
-                    # isn't generated. The rate limit server keys its counter on the
-                    # descriptor + month.
-                    rate_limits:
-                    # Requests: 1 hit, enforced before the request goes upstream.
-                    - actions:
-                      - &bucket { metadata: { descriptor_key: bucket, metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: bucket } ] } } }
-                      - &model  { metadata: { descriptor_key: model,  metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: model } ] } } }
-                      - { metadata: { descriptor_key: limit, metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: rl_slot }, { key: requests_month } ] } } }
-                      limit: { dynamic_metadata: { metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: rl_limit }, { key: requests_month } ] } } }
 
-                    # Tokens, check: 0 hits, passes while the counter is not over the limit.
-                    - actions:
-                      - *bucket
-                      - *model
-                      - &tokens_slot { metadata: { descriptor_key: limit, metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: rl_slot }, { key: tokens_month } ] } } }
-                      limit: &tokens_limit { dynamic_metadata: { metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: rl_limit }, { key: tokens_month } ] } } }
-                      hits_addend: { number: 0 }
+              # LLM API: /v1/<provider>/<model>/..., one route per model (see "Model
+              # providers" at the top).
+              # Provider "primary"
+              - name: primary/gpt-5.4
+                match: { prefix: "/v1/primary/gpt-5.4/" }
+                route:
+                  cluster: primary/gpt-5.4
+                  timeout: 0s                        # streams can run long
+                  auto_host_rewrite: true            # Host: the Foundry resource
+                  prefix_rewrite: "/openai/v1/"      # Foundry's OpenAI v1 API
+                request_headers_to_add:
+                - header: { key: api-key, value: "%ENVIRONMENT(LLM_KEY_PRIMARY_GPT_5_4)%" }
+                  append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                typed_per_filter_config:
+                  envoy.filters.http.ext_authz:      # the model for llm-access and the rate limits
+                    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                    check_settings: { context_extensions: { model: primary/gpt-5.4 } }
 
-                    # Tokens, charge: when the stream completes, add usage.total_tokens from
-                    # the last SSE event to the same counter. Fire-and-forget.
-                    - apply_on_stream_done: true
-                      actions:
-                      - *bucket
-                      - *model
-                      - *tokens_slot
-                      limit: *tokens_limit
-                      hits_addend: { format: "%DYNAMIC_METADATA(llm.usage:total_tokens)%" }
+              - name: primary/gpt-5.4-mini
+                match: { prefix: "/v1/primary/gpt-5.4-mini/" }
+                route:
+                  cluster: primary/gpt-5.4-mini
+                  timeout: 0s                        # streams can run long
+                  auto_host_rewrite: true            # Host: the Foundry resource
+                  prefix_rewrite: "/openai/v1/"      # Foundry's OpenAI v1 API
+                request_headers_to_add:
+                - header: { key: api-key, value: "%ENVIRONMENT(LLM_KEY_PRIMARY_GPT_5_4_MINI)%" }
+                  append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                typed_per_filter_config:
+                  envoy.filters.http.ext_authz:      # the model for llm-access and the rate limits
+                    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                    check_settings: { context_extensions: { model: primary/gpt-5.4-mini } }
+
+              - name: primary/gpt-5.4-nano
+                match: { prefix: "/v1/primary/gpt-5.4-nano/" }
+                route:
+                  cluster: primary/gpt-5.4-nano
+                  timeout: 0s                        # streams can run long
+                  auto_host_rewrite: true            # Host: the Foundry resource
+                  prefix_rewrite: "/openai/v1/"      # Foundry's OpenAI v1 API
+                request_headers_to_add:
+                - header: { key: api-key, value: "%ENVIRONMENT(LLM_KEY_PRIMARY_GPT_5_4_NANO)%" }
+                  append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                typed_per_filter_config:
+                  envoy.filters.http.ext_authz:      # the model for llm-access and the rate limits
+                    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                    check_settings: { context_extensions: { model: primary/gpt-5.4-nano } }
+
+              # Provider "secondary"
+              - name: secondary/gpt-5.4-mini
+                match: { prefix: "/v1/secondary/gpt-5.4-mini/" }
+                route:
+                  cluster: secondary/gpt-5.4-mini
+                  timeout: 0s                        # streams can run long
+                  auto_host_rewrite: true            # Host: the Foundry resource
+                  prefix_rewrite: "/openai/v1/"      # Foundry's OpenAI v1 API
+                request_headers_to_add:
+                - header: { key: api-key, value: "%ENVIRONMENT(LLM_KEY_SECONDARY_GPT_5_4_MINI)%" }
+                  append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                typed_per_filter_config:
+                  envoy.filters.http.ext_authz:      # the model for llm-access and the rate limits
+                    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                    check_settings: { context_extensions: { model: secondary/gpt-5.4-mini } }
+
+              # Any other path under /v1/: no such provider or model. Answered without
+              # an authorization call; not counted by the rate limits.
+              - name: unknown-model
+                match: { prefix: "/v1/" }
+                direct_response:
+                  status: 404
+                  body: { inline_string: '{"error":{"message":"No such provider or model. Use /v1/<provider>/<model>/..., for example /v1/primary/gpt-5.4/chat/completions.","type":"invalid_request_error","code":"model_not_found"}}' }
+                response_headers_to_add:
+                - header: { key: content-type, value: application/json }
+                  append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                typed_per_filter_config:
+                  envoy.filters.http.ext_authz:
+                    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                    disabled: true
+                  envoy.filters.http.ratelimit: *no_rate_limit
 
           http_filters:
           - name: envoy.filters.http.jwt_authn
@@ -195,14 +290,6 @@ static_resources:
                     - provider_name: idp
                     - allow_missing: {}
 
-          - name: envoy.filters.http.json_to_metadata
-            typed_config:
-              "@type": type.googleapis.com/envoy.extensions.filters.http.json_to_metadata.v3.JsonToMetadata
-              request_rules:
-                rules:
-                - selectors: [ { key: model } ]
-                  on_present: { metadata_namespace: llm.request, key: model, type: STRING }
-
           - name: envoy.filters.http.ext_authz
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
@@ -212,7 +299,7 @@ static_resources:
                 timeout: 0.5s
               failure_mode_allow: false
               status_on_error: { code: ServiceUnavailable }
-              metadata_context_namespaces: [ envoy.filters.http.jwt_authn, llm.request ]
+              metadata_context_namespaces: [ envoy.filters.http.jwt_authn ]
 
           - name: envoy.filters.http.sse_to_metadata
             typed_config:
@@ -245,18 +332,76 @@ static_resources:
               "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
 
   clusters:
-  # The LLM backend. transport_socket is TLS (with SNI and certificate checks) or
-  # plain TCP, per the infra parameter llmBackendTls.
-  - name: llm_upstream
+  # One cluster per model: its Foundry resource (see "Model providers" at the top).
+  # Provider "primary"
+  - name: primary/gpt-5.4
     type: LOGICAL_DNS
     dns_lookup_family: V4_PREFERRED
     connect_timeout: 2s
-    transport_socket: __LLM_BACKEND_TRANSPORT_SOCKET__
+    transport_socket:
+      name: envoy.transport_sockets.tls
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+        sni: __HOST_PRIMARY_GPT_5_4__
+        common_tls_context:
+          validation_context:
+            trusted_ca: { filename: /etc/ssl/certs/ca-certificates.crt }
+            match_typed_subject_alt_names: [ { san_type: DNS, matcher: { exact: __HOST_PRIMARY_GPT_5_4__ } } ]
     load_assignment:
-      cluster_name: llm_upstream
-      endpoints:
-      - lb_endpoints:
-        - endpoint: { address: { socket_address: { address: "__LLM_BACKEND_HOST__", port_value: __LLM_BACKEND_PORT__ } } }
+      cluster_name: primary/gpt-5.4
+      endpoints: [ { lb_endpoints: [ { endpoint: { address: { socket_address: { address: __HOST_PRIMARY_GPT_5_4__, port_value: 443 } } } } ] } ]
+
+  - name: primary/gpt-5.4-mini
+    type: LOGICAL_DNS
+    dns_lookup_family: V4_PREFERRED
+    connect_timeout: 2s
+    transport_socket:
+      name: envoy.transport_sockets.tls
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+        sni: __HOST_PRIMARY_GPT_5_4_MINI__
+        common_tls_context:
+          validation_context:
+            trusted_ca: { filename: /etc/ssl/certs/ca-certificates.crt }
+            match_typed_subject_alt_names: [ { san_type: DNS, matcher: { exact: __HOST_PRIMARY_GPT_5_4_MINI__ } } ]
+    load_assignment:
+      cluster_name: primary/gpt-5.4-mini
+      endpoints: [ { lb_endpoints: [ { endpoint: { address: { socket_address: { address: __HOST_PRIMARY_GPT_5_4_MINI__, port_value: 443 } } } } ] } ]
+
+  - name: primary/gpt-5.4-nano
+    type: LOGICAL_DNS
+    dns_lookup_family: V4_PREFERRED
+    connect_timeout: 2s
+    transport_socket:
+      name: envoy.transport_sockets.tls
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+        sni: __HOST_PRIMARY_GPT_5_4_NANO__
+        common_tls_context:
+          validation_context:
+            trusted_ca: { filename: /etc/ssl/certs/ca-certificates.crt }
+            match_typed_subject_alt_names: [ { san_type: DNS, matcher: { exact: __HOST_PRIMARY_GPT_5_4_NANO__ } } ]
+    load_assignment:
+      cluster_name: primary/gpt-5.4-nano
+      endpoints: [ { lb_endpoints: [ { endpoint: { address: { socket_address: { address: __HOST_PRIMARY_GPT_5_4_NANO__, port_value: 443 } } } } ] } ]
+
+  # Provider "secondary"
+  - name: secondary/gpt-5.4-mini
+    type: LOGICAL_DNS
+    dns_lookup_family: V4_PREFERRED
+    connect_timeout: 2s
+    transport_socket:
+      name: envoy.transport_sockets.tls
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+        sni: __HOST_SECONDARY_GPT_5_4_MINI__
+        common_tls_context:
+          validation_context:
+            trusted_ca: { filename: /etc/ssl/certs/ca-certificates.crt }
+            match_typed_subject_alt_names: [ { san_type: DNS, matcher: { exact: __HOST_SECONDARY_GPT_5_4_MINI__ } } ]
+    load_assignment:
+      cluster_name: secondary/gpt-5.4-mini
+      endpoints: [ { lb_endpoints: [ { endpoint: { address: { socket_address: { address: __HOST_SECONDARY_GPT_5_4_MINI__, port_value: 443 } } } } ] } ]
 
   - name: llm_access_grpc
     type: STRICT_DNS

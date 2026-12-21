@@ -37,7 +37,7 @@ client ──► Envoy ───────────────────
 | `x-api-key: GW_…` | No token, so it's allowed through (`allow_missing`). | 401: API keys are only accepted in the Authorization header. |
 | nothing | Allowed through. | 401. |
 
-After authorization, Envoy removes `authorization` and `x-api-key` and sets `x-gw-bucket`, `x-gw-client-app`, `x-gw-subject` and `x-gw-auth-method`, overwriting anything the client sent. Add the backend's own credentials on the route (see the comment in `envoy.yaml`).
+After authorization, Envoy removes `authorization` and `x-api-key` and sets `x-gw-bucket`, `x-gw-client-app`, `x-gw-subject` and `x-gw-auth-method`, overwriting anything the client sent. Add the backend's own credentials on the route (see the comment in `envoy.yaml`). The Azure deployment adds a separate API key on each model's route.
 
 ## API keys (OAuth2 token required)
 
@@ -169,6 +169,7 @@ For a service principal or workload identity instead of a managed identity, chan
 [`infra/`](infra/) is a Bicep project built from Azure Verified Modules. It deploys:
 - **Container Apps:** Envoy and llm-access, plus a manually triggered **db-init** job that prepares the database.
 - **Data stores:** Azure Cache for Redis (Basic) and Azure Database for PostgreSQL, both behind private endpoints.
+- **LLM backend: model providers.** Two Microsoft Foundry instances, `primary` (`gpt-5.4`, `gpt-5.4-mini`, `gpt-5.4-nano`) and `secondary` (`gpt-5.4-mini`). Clients call `/v1/<provider>/<model>/...`, for example `/v1/secondary/gpt-5.4-mini/chat/completions`. `envoy/envoy.azure.yaml` has a static route per model, grouped by provider. Each model has its own Foundry resource and API key, and its own limits (`secondary/gpt-5.4-mini`).
 - **Identity:** Microsoft Entra ID as the identity provider. Workloads use system-assigned managed identities, and PostgreSQL accepts Entra sign-ins only.
 
 `infra/deploy.sh <resource-group>` builds the images and deploys. See [`infra/README.md`](infra/README.md).
@@ -176,7 +177,7 @@ For a service principal or workload identity instead of a managed identity, chan
 ## Files
 
 - `envoy/envoy.yaml`: filters, routes and the three rate limit rules.
-- `envoy/envoy.azure.yaml`: the same for Azure (Entra ID, Container Apps addresses); keep it in step with `envoy.yaml`.
+- `envoy/envoy.azure.yaml`: the same for Azure (Entra ID, Container Apps addresses), with the model providers' routes and clusters; keep it in step with `envoy.yaml`.
 - `envoy/Dockerfile`, `envoy/start.sh`: the Envoy image with the rate limit server added.
 - `envoy/ratelimit/llm.yaml`: rate limit server domain (no descriptors), built into the image.
 - `otel-collector/`: OpenTelemetry Collector configuration for the access logs (local, Azure Monitor, console).
@@ -184,7 +185,7 @@ For a service principal or workload identity instead of a managed identity, chan
 - `db-init/`: the init job's image: creates the database and roles, applies the migrations.
 - `bruno/`: Bruno collection with test requests.
 - `llm-access/migrations/001_schema.sql`: configuration tables.
-- `llm-access/internal/authz`: ext_authz (JWT claims or API key → bucket, model check, limit metadata).
+- `llm-access/internal/authz`: ext_authz (JWT claims or API key → bucket, model check, limit metadata). The model is `model` from the request body, or the one a route names in its ext_authz `context_extensions` (the Azure provider routes).
 - `llm-access/internal/apikeys`: API key endpoints.
 - `llm-access/internal/store`: all SQL.
 - `llm-access/internal/config`: reads the `ACCESS_*` environment variables.

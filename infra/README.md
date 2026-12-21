@@ -3,8 +3,9 @@
 Deploys the gateway to Azure with [Azure Verified Modules](https://aka.ms/avm) (AVM):
 
 ```
-client ──HTTPS──► Container Apps ingress ──► Envoy app ─────────────────────────► LLM backend
-                                              │ envoy + rate limit server        (llmBackendHost)
+client ──HTTPS──► Container Apps ingress ──► Envoy app ──/v1/<provider>/<model>/, own API key──► Foundry resource per model
+                                              │ envoy + rate limit server            primary:   gpt-5.4 · gpt-5.4-mini · gpt-5.4-nano
+                                              │                                      secondary: gpt-5.4-mini
                                               │ otel-collector (sidecar)
                                               ├─ JWKS ──► Microsoft Entra ID
                                               ├─ TCP ──► llm-access app ──Entra token──► PostgreSQL (private endpoint)
@@ -19,11 +20,12 @@ db-init job (manual trigger) ──Entra token──► PostgreSQL: database, ro
 |---|---|---|
 | Log Analytics workspace | `avm/res/operational-insights/workspace` | Container Apps console and system logs. |
 | Virtual network | `avm/res/network/virtual-network` | `/23` delegated to Container Apps, `/24` for private endpoints. |
-| Private DNS zones (3) | `avm/res/network/private-dns-zone` | PostgreSQL, Redis, Key Vault. |
+| Private DNS zones (6) | `avm/res/network/private-dns-zone` | PostgreSQL, Redis, Key Vault, and Foundry's three (`cognitiveservices`, `openai`, `services.ai`). |
 | Container registry (Basic) | `avm/res/container-registry/registry` | Images; pulled with the apps' system-assigned identities (`AcrPull`). No admin user. |
-| Key Vault | `avm/res/key-vault/vault` | Redis access key and the optional LLM backend credential. Private endpoint only, RBAC. |
+| Key Vault | `avm/res/key-vault/vault` | Redis access key and the models' API keys. Private endpoint only, RBAC. |
 | Azure Cache for Redis (Basic) | `avm/res/cache/redis` | Rate limit counters. TLS only, private endpoint only. |
 | Azure Database for PostgreSQL | `avm/res/db-for-postgre-sql/flexible-server` | Configuration. **Entra authentication only**, private endpoint only. |
+| Microsoft Foundry (one per model, per provider) | `avm/res/cognitive-services/account` | Kind `AIServices`, one model deployment each (see *LLM backend*). API key authentication, private endpoint only. The module writes key 1 to Key Vault. |
 | Container Apps environment | `avm/res/app/managed-environment` | Workload profiles (Consumption), in the virtual network. |
 | Container app `envoy` | `avm/res/app/container-app` | Public HTTPS ingress → port 10000. Envoy + rate limit server, collector sidecar. |
 | Container app `llm-access` | `avm/res/app/container-app` | Internal TCP ingress: 9001 (ext_authz), 8080 (API keys). |
@@ -51,7 +53,7 @@ With `entraAppRoleAssignmentRequired=true`, Entra only issues tokens to users an
 
 | Identity of | Permissions |
 |---|---|
-| `ca-…-envoy` | `AcrPull`; `Key Vault Secrets User` (Redis key, backend credential); `Monitoring Metrics Publisher` on the DCR when access logs go to Azure Monitor (used by the collector). |
+| `ca-…-envoy` | `AcrPull`; `Key Vault Secrets User` (Redis key, the models' API keys); `Monitoring Metrics Publisher` on the DCR when access logs go to Azure Monitor (used by the collector). |
 | `ca-…-llm-access` | `AcrPull`. A PostgreSQL role with the app's name, created by db-init, with read/write on the tables. llm-access signs in with an Entra token (`ACCESS_DATABASE_ENTRA_AUTH=true`). |
 | `caj-…-db-init` | `AcrPull`. **Entra administrator** of the PostgreSQL server. |
 
@@ -62,7 +64,47 @@ A system-assigned identity only exists once its app does, but the app needs `Acr
 
 `deploy.sh` does this for every app or job that doesn't exist yet (`bootstrap` parameter).
 
-The only secret is the Redis access key: the rate limit server (`envoyproxy/ratelimit`) can't sign in with Entra. The Redis module writes the key to Key Vault, and the Envoy app reads it from there.
+Two kinds of secrets remain, both created by Azure, written to Key Vault by their modules and read from there by the Envoy app:
+- **Redis access key:** the rate limit server (`envoyproxy/ratelimit`) can't sign in with Entra.
+- **The models' API keys:** one per Foundry resource (see *LLM backend*).
+
+## LLM backend: model providers
+
+A **provider** is a backend with its own models: here two Microsoft Foundry instances, `primary` and `secondary`. Clients choose the provider and the model in the path: `/v1/<provider>/<model>/<OpenAI API path>`, for example `POST /v1/secondary/gpt-5.4-mini/chat/completions`. With an OpenAI SDK, that is the base URL `https://<gateway>/v1/secondary/gpt-5.4-mini`.
+
+The providers and their models are set in `llmProviders` in [`main.bicepparam`](main.bicepparam). Each model gets its own Foundry resource (so its own API key) with one deployment named after the model:
+
+| Provider | Path | Deployment (= `model` in the body) | Version | SKU | Capacity |
+|---|---|---|---|---|---|
+| `primary` | `/v1/primary/gpt-5.4/` | `gpt-5.4` | 2026-03-05 | GlobalStandard | 10 (10K tokens per minute) |
+| | `/v1/primary/gpt-5.4-mini/` | `gpt-5.4-mini` | 2026-03-17 | GlobalStandard | 10 |
+| | `/v1/primary/gpt-5.4-nano/` | `gpt-5.4-nano` | 2026-03-17 | GlobalStandard | 10 |
+| `secondary` | `/v1/secondary/gpt-5.4-mini/` | `gpt-5.4-mini` | 2026-03-17 | GlobalStandard | 10 |
+
+Auto-upgrade is off (`NoAutoUpgrade`), so a model only changes when you change its version here.
+
+**In Envoy: static routes in [`envoy/envoy.azure.yaml`](../envoy/envoy.azure.yaml)**, a route and a cluster per model, grouped by provider. `main.bicep` only fills in the Foundry host names (`__HOST_<PROVIDER>_<MODEL>__`). For `/v1/secondary/gpt-5.4-mini/`:
+
+| | |
+|---|---|
+| Route | matches the path prefix `/v1/secondary/gpt-5.4-mini/`; nothing is read from the body |
+| Model for llm-access | `secondary/gpt-5.4-mini`, set by the route (ext_authz `context_extensions`). The access check, `model_limits`, the rate limits and the access logs use this name, so the same model at two providers has separate limits. |
+| Cluster | `secondary/gpt-5.4-mini`: Foundry resource `ais-<env>-secondary-gpt-5-4-mini-<suffix>`, through its private endpoint over TLS |
+| Path | `/v1/secondary/gpt-5.4-mini/...` → `/openai/v1/...` (Foundry's OpenAI v1 API) |
+| API key | Key Vault secret `llm-key-secondary-gpt-5-4-mini` → Container Apps secret → environment variable `LLM_KEY_SECONDARY_GPT_5_4_MINI` → `api-key` header (overwrites a client's) |
+| Rate limits | per bucket, model and month. Set once on the virtual host for all model routes. |
+
+The `model` in the request body goes to Foundry unchanged and must be the deployment name (`gpt-5.4-mini`). Each Foundry resource has only that one deployment, so a different `model` in the body gets an error from Foundry and can't reach another model.
+
+**Any other path under `/v1/`** (unknown provider or model, or the old `/v1/chat/completions`) gets `404` with an OpenAI-style error (`"code": "model_not_found"`), without a call to llm-access or the rate limit server.
+
+**Extending:**
+- **A model:** add it to the provider's `models` in `main.bicepparam`. Add its route and cluster to `envoy/envoy.azure.yaml`: copy another model's and change the names, the API key variable and the host placeholder. Run `deploy.sh`. That creates its Foundry resource and key. Then give it limits in `model_limits` as `<provider>/<model>` (see *After deploying*).
+- **A provider:** add an entry to `llmProviders`, and its routes and clusters to `envoy/envoy.azure.yaml`. The routes and clusters decide how Envoy calls the provider: path, authentication header, TLS. A provider that isn't Foundry also needs the resources that put its keys in Key Vault, next to the `foundry` module.
+- **Keep the two in step:** a model in `llmProviders` without a route can't be called. A route without a model in `llmProviders` keeps its `__HOST_…__` placeholder, and its calls fail.
+- **Availability:** check that the model and SKU are available in your region and that the subscription has quota: `az cognitiveservices model list -l <region>` and `az cognitiveservices usage list -l <region>`. `foundryLocation` can put Foundry in another region than the rest.
+
+**Rotating a key:** regenerate key 1 of the model's Foundry resource (`az cognitiveservices account keys regenerate -g <rg> -n <foundry name> --key-name key1`) and run `deploy.sh`, which writes the new key to Key Vault. Container Apps picks up the new Key Vault version within 30 minutes and then restarts the Envoy revision, because the key is in an environment variable. To make that immediate: `az containerapp revision restart -g <rg> -n <envoyAppName> --revision <active revision>`. Calls to that model fail with `401` from Foundry until the restart.
 
 ## Deploy
 
@@ -75,9 +117,6 @@ Prerequisites:
 
 ```sh
 export LLMGW_ENV=dev                                  # in resource names
-export LLM_BACKEND_HOST=myresource.openai.azure.com   # required
-export UPSTREAM_AUTH_HEADER=api-key                   # optional backend credential
-export UPSTREAM_AUTH_VALUE=...                        #   (stored in Key Vault)
 infra/deploy.sh rg-llmgw-dev westeurope
 ```
 
@@ -89,8 +128,6 @@ infra/deploy.sh rg-llmgw-dev westeurope
 
 Run it again for every change: all steps are safe to repeat. The parameters are in [`main.bicepparam`](main.bicepparam). Values that differ per environment, and secrets, are read from environment variables there.
 
-For an LLM backend without TLS (for example an internal service), set `llmBackendTls=false` and `llmBackendPort` in `main.bicepparam`.
-
 ## After deploying
 
 **1. Register a client application.** Its `id` is the client's Entra application (client) ID:
@@ -98,8 +135,10 @@ For an LLM backend without TLS (for example an internal service), set `llmBacken
 ```sql
 insert into client_applications (id, name) values ('<client app id>', 'Chat application');
 insert into model_limits (client_app_id, model, kind, amount) values
-  ('<client app id>', 'gpt-4o', 'requests', 500),
-  ('<client app id>', 'gpt-4o', 'tokens',   2000000);
+  ('<client app id>', 'primary/gpt-5.4',        'requests', 500),
+  ('<client app id>', 'primary/gpt-5.4',        'tokens',   2000000),
+  ('<client app id>', 'primary/gpt-5.4-mini',   'tokens',   5000000),
+  ('<client app id>', 'secondary/gpt-5.4-mini', 'tokens',   5000000);
 ```
 
 PostgreSQL has no public endpoint and accepts Entra sign-ins only. To run SQL:
@@ -117,8 +156,8 @@ psql "host=<postgresFqdn> dbname=access user=<your UPN or group name> sslmode=re
 ```sh
 token=$(curl -s <entraTokenEndpoint> -d grant_type=client_credentials \
   -d client_id=<client app id> -d client_secret=<secret> -d scope=<entraApiScope> | jq -r .access_token)
-curl https://<gateway>/v1/chat/completions -H "Authorization: Bearer $token" \
-  -H 'content-type: application/json' -d '{"model":"gpt-4o","stream":true,"messages":[...]}'
+curl https://<gateway>/v1/primary/gpt-5.4/chat/completions -H "Authorization: Bearer $token" \
+  -H 'content-type: application/json' -d '{"model":"gpt-5.4","stream":true,"messages":[...]}'
 ```
 
 For a user, the client app requests the delegated scope `<application ID URI>/Gateway.Access`.
@@ -151,7 +190,7 @@ The collector runs as a sidecar in the Envoy app, and Envoy sends to `127.0.0.1:
 
 ## How the configuration gets to the containers
 
-- **Envoy:** `envoy/envoy.azure.yaml` is a copy of `envoy.yaml` for Azure. Bicep fills in its `__PLACEHOLDERS__` and mounts it as a Container Apps secret volume at `/etc/envoy-azure/envoy.yaml`. **Keep it in step with `envoy.yaml`.**
+- **Envoy:** `envoy/envoy.azure.yaml` is a copy of `envoy.yaml` for Azure, plus the provider routes and clusters. Bicep fills in its `__PLACEHOLDERS__` and mounts it as a Container Apps secret volume at `/etc/envoy-azure/envoy.yaml`. **Keep it in step with `envoy.yaml`.**
 - **Collector:** its configuration is mounted the same way at `/etc/otelcol/`.
 - **Redeploys:** a change to either configuration starts a new revision (`CONFIG_HASH`).
 - **llm-access:** configured with `ACCESS_*` environment variables, as in `.env.example`.
@@ -160,10 +199,16 @@ The collector runs as a sidecar in the Envoy app, and Envoy sends to `127.0.0.1:
 
 Not yet deployed to Azure. Checked locally:
 - **Bicep:** `bicep build` (0.50.24) of `main.bicep` without warnings, and `bicep build-params` of `main.bicepparam`.
-- **Envoy:** `envoy --mode validate` on `envoy.azure.yaml`, rendered with TLS + credential header and without.
+- **Envoy:** `envoy --mode validate` on `envoy.azure.yaml` with the host names filled in. The same rendering, with local addresses and test models, ran in the local stack against a fake Foundry with TLS for four models on two providers:
+  - **Routing:** each path reached its own host on `/openai/v1/...` with its own `api-key`, a client's `api-key` header was overwritten, and the body's `model` was unchanged.
+  - **Separate limits:** a limit of 2 requests on `secondary/gpt-4o-mini` gave `429` on the third call, while `primary/gpt-4o-mini` went on.
+  - **Authentication:** API keys and OAuth2 worked on the model paths. A missing or invalid token got `401`.
+  - **Unknown paths:** got the JSON `404` without calls to llm-access or the rate limit server.
+  - **Access logs:** showed the path the client called and the model `secondary/gpt-4o-mini`.
 - **Collector:** `otelcol-contrib validate` on `console.yaml` and `azure.yaml`.
 - **db-init:** run twice against PostgreSQL 17, with a stub for Azure's `pgaadauth_create_principal_with_oid`.
-- **llm-access:** `go test`, and `e2e.sh` (39 checks) on the local stack.
+- **llm-access:** `go test` (including the model set by the route), and `e2e.sh` (39 checks) on the local stack.
+- **Not checked:** model availability and quota in your region. Foundry's model catalogue changes often.
 
 ## Known limits
 
@@ -171,4 +216,10 @@ Not yet deployed to Azure. Checked locally:
 - **Azure Cache for Redis is being retired** in favour of Azure Managed Redis. Check that your subscription can still create new caches, and plan the move.
 - **Container Apps ingress ends a request after 240 seconds,** so longer streams are cut off. Such a stream is not charged tokens (see *Known behaviour* in the main README).
 - **Key Vault purge protection** (default on) keeps a deleted vault's name for 90 days. Set `keyVaultPurgeProtection=false` for short-lived environments.
+- **Model capacity is small:** 10K tokens per minute per deployment. Foundry answers `429` above that, separately from the gateway's own limits. Raise `capacity` within your quota.
+- **The gpt-5.4 models retire in September 2027** (Microsoft's announced date). Plan the switch to a newer version in `llmProviders` and `envoy.azure.yaml`.
+- **API keys are long-lived secrets.** Anyone with a key can call that model directly, but only from a network that reaches the private endpoint. Rotate them regularly (see *LLM backend*).
+- **Paths differ from OpenAI's:** clients set the base URL per model (`https://<gateway>/v1/<provider>/<model>`). The local setup (`envoy.yaml`) keeps `/v1/...` with the model from the body.
+- **Requests without a body** (for example `GET /v1/primary/gpt-5.4/models`) pass the gateway, because the route names the model, and go to that model's Foundry resource as they are. They count as requests.
+- **Foundry portal:** with `foundryPublicNetworkAccess=Disabled`, the portal and Foundry projects only work from a network that reaches the private endpoint.
 - **The PostgreSQL defaults are small:** Burstable `Standard_B1ms`, no high availability. Change `postgresSkuName`, `postgresTier` and the module's `highAvailability` for production.

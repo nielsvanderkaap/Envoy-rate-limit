@@ -62,23 +62,52 @@ param entraAppRoleAssignmentRequired bool = false
 @description('Extra Microsoft Entra administrators of PostgreSQL, for example a group of operators: [{ objectId, principalName, principalType: Group|User|ServicePrincipal }]. They can manage the configuration tables.')
 param postgresEntraAdmins array = []
 
-// LLM backend -----------------------------------------------------------------
+// LLM backend: model providers -----------------------------------------------------
 
-@description('Host name of the LLM backend, for example myresource.openai.azure.com.')
-param llmBackendHost string
+@description('The model providers. Each model gets its own Microsoft Foundry resource (so its own API key) with one deployment named after the model. Clients call /v1/<provider>/<model>/...; Envoy\'s routes for them are in envoy/envoy.azure.yaml, which must list the same models.')
+@minLength(1)
+param llmProviders llmProviderType[] = [
+  {
+    name: 'primary'
+    models: [
+      { name: 'gpt-5.4', version: '2026-03-05', skuName: 'GlobalStandard', capacity: 10 }
+      { name: 'gpt-5.4-mini', version: '2026-03-17', skuName: 'GlobalStandard', capacity: 10 }
+      { name: 'gpt-5.4-nano', version: '2026-03-17', skuName: 'GlobalStandard', capacity: 10 }
+    ]
+  }
+  {
+    name: 'secondary'
+    models: [
+      { name: 'gpt-5.4-mini', version: '2026-03-17', skuName: 'GlobalStandard', capacity: 10 }
+    ]
+  }
+]
 
-@description('Port of the LLM backend.')
-param llmBackendPort int = 443
+@description('Region of the Foundry resources; the models must be available there.')
+param foundryLocation string = location
 
-@description('Connect to the LLM backend with TLS (certificate and host name checked).')
-param llmBackendTls bool = true
+@description('Public network access to Foundry. Disabled: only through the private endpoints (the Foundry portal\'s playground then needs network access too).')
+@allowed(['Enabled', 'Disabled'])
+param foundryPublicNetworkAccess string = 'Disabled'
 
-@description('Header that carries the backend credential, for example api-key or authorization. Empty: no credential is added.')
-param upstreamAuthHeaderName string = ''
+type llmProviderType = {
+  @description('Provider name: lower-case letters, digits and "-". In the path (/v1/<provider>/...), resource and secret names, and the name of its Envoy file (envoy/envoy.azure.yaml).')
+  name: string
+  @description('The provider\'s models.')
+  @minLength(1)
+  models: foundryModelType[]
+}
 
-@description('Value of that header, for example the API key or "Bearer <key>". Stored in Key Vault.')
-@secure()
-param upstreamAuthValue string = ''
+type foundryModelType = {
+  @description('Model name, also the deployment name in Foundry.')
+  name: string
+  @description('Model version.')
+  version: string
+  @description('Deployment type, for example GlobalStandard, DataZoneStandard or Standard.')
+  skuName: string
+  @description('Thousands of tokens per minute.')
+  capacity: int
+}
 
 // llm-access ------------------------------------------------------------------
 
@@ -158,9 +187,27 @@ var names = {
 
 var databaseName = 'access'
 var redisKeySecretName = 'redis-primary-key'
-var upstreamAuthSecretName = 'upstream-auth'
-var useUpstreamAuth = !empty(upstreamAuthHeaderName) && !empty(upstreamAuthValue)
 var useAzureMonitor = !empty(otlpLogsEndpoint)
+
+// Every model of every provider. One Foundry resource per model, so that every model
+// has its own API key.
+//   id: <provider>-<model name in lower case, "." and "_" as "-">, for example
+//       secondary-gpt-5-4-mini: in resource and secret names. In upper case with "_"
+//       (SECONDARY_GPT_5_4_MINI), in the names of the API key variable and of the
+//       host name placeholder in envoy/envoy.azure.yaml.
+var providerModels = flatten(map(llmProviders, p => map(p.models, m => {
+  ...m
+  provider: p.name
+  id: '${p.name}-${replace(replace(toLower(m.name), '.', '-'), '_', '-')}'
+})))
+var llmModels = map(providerModels, m => {
+  ...m
+  account: 'ais-${base}-${m.id}-${take(suffix, 6)}' // also its subdomain: globally unique
+  host: 'ais-${base}-${m.id}-${take(suffix, 6)}.openai.azure.com'
+  keySecret: 'llm-key-${m.id}' // Key Vault and Container Apps secret with the API key
+  keyEnv: 'LLM_KEY_${toUpper(replace(m.id, '-', '_'))}' // Envoy reads the key from this variable
+  hostPlaceholder: 'HOST_${toUpper(replace(m.id, '-', '_'))}' // in envoy/envoy.azure.yaml
+})
 
 // ---------------------------------------------------------------------------
 // Monitoring and network
@@ -191,7 +238,7 @@ module vnet 'br/public:avm/res/network/virtual-network:0.11.0' = {
         delegation: 'Microsoft.App/environments'
       }
       {
-        // Private endpoints of PostgreSQL, Redis and Key Vault.
+        // Private endpoints of PostgreSQL, Redis, Key Vault and Foundry.
         name: 'snet-private-endpoints'
         addressPrefix: cidrSubnet(vnetAddressPrefix, 24, 2)
       }
@@ -202,17 +249,21 @@ module vnet 'br/public:avm/res/network/virtual-network:0.11.0' = {
 var containerAppsSubnetId = vnet.outputs.subnetResourceIds[0]
 var privateEndpointSubnetId = vnet.outputs.subnetResourceIds[1]
 
-var privateDnsZoneNames = {
-  postgres: 'privatelink.postgres.database.azure.com'
-  redis: 'privatelink.redis.cache.windows.net'
-  keyVault: 'privatelink.vaultcore.azure.net'
-}
+// In this order: the indexes are used below. The last three are Foundry's.
+var privateDnsZoneNames = [
+  'privatelink.vaultcore.azure.net'
+  'privatelink.postgres.database.azure.com'
+  'privatelink.redis.cache.windows.net'
+  'privatelink.cognitiveservices.azure.com'
+  'privatelink.openai.azure.com'
+  'privatelink.services.ai.azure.com'
+]
 
 module privateDnsZones 'br/public:avm/res/network/private-dns-zone:0.8.1' = [
-  for zone in items(privateDnsZoneNames): {
-    name: 'dns-${zone.key}'
+  for zone in privateDnsZoneNames: {
+    name: 'dns-${replace(zone, '.', '-')}'
     params: {
-      name: zone.value
+      name: zone
       tags: tags
       virtualNetworkLinks: [
         {
@@ -224,7 +275,6 @@ module privateDnsZones 'br/public:avm/res/network/private-dns-zone:0.8.1' = [
   }
 ]
 
-// items() sorts by key: keyVault, postgres, redis.
 var dnsZoneKeyVaultId = privateDnsZones[0].outputs.resourceId
 var dnsZonePostgresId = privateDnsZones[1].outputs.resourceId
 var dnsZoneRedisId = privateDnsZones[2].outputs.resourceId
@@ -262,8 +312,8 @@ module registry 'br/public:avm/res/container-registry/registry:0.13.3' = {
   }
 }
 
-// Secrets for Envoy: the Redis access key (exported by the Redis module) and the
-// optional LLM backend credential. Reached through a private endpoint only.
+// Secrets for Envoy: the Redis access key and the models' API keys (exported by the
+// Redis and Foundry modules). Reached through a private endpoint only.
 module keyVault 'br/public:avm/res/key-vault/vault:0.15.0' = {
   name: 'keyVault'
   params: {
@@ -284,7 +334,6 @@ module keyVault 'br/public:avm/res/key-vault/vault:0.15.0' = {
         privateDnsZoneGroup: { privateDnsZoneGroupConfigs: [{ privateDnsZoneResourceId: dnsZoneKeyVaultId }] }
       }
     ]
-    secrets: useUpstreamAuth ? [{ name: upstreamAuthSecretName, value: upstreamAuthValue }] : []
   }
 }
 
@@ -367,6 +416,59 @@ module postgres 'br/public:avm/res/db-for-postgre-sql/flexible-server:0.16.2' = 
     ]
   }
 }
+
+// ---------------------------------------------------------------------------
+// Microsoft Foundry: the LLM backend
+// ---------------------------------------------------------------------------
+
+// One Foundry resource (Azure AI Services with project management) per model, with one deployment named after the model. Each has its
+// own API keys: the module writes key 1 to Key Vault (llm-key-<id>), and Envoy
+// sends it in the api-key header on that model's route.
+module foundry 'br/public:avm/res/cognitive-services/account:0.19.3' = [
+  for m in llmModels: {
+    name: 'foundry-${m.id}'
+    params: {
+      name: m.account
+      location: foundryLocation
+      tags: tags
+      kind: 'AIServices'
+      sku: 'S0'
+      customSubDomainName: m.account
+      allowProjectManagement: true
+      disableLocalAuth: false // API keys: one per model
+      publicNetworkAccess: foundryPublicNetworkAccess
+      networkAcls: {
+        defaultAction: foundryPublicNetworkAccess == 'Enabled' ? 'Allow' : 'Deny'
+        bypass: 'AzureServices'
+      }
+      privateEndpoints: [
+        {
+          location: location // the network's region, which may differ from foundryLocation
+          subnetResourceId: privateEndpointSubnetId
+          privateDnsZoneGroup: {
+            privateDnsZoneGroupConfigs: [
+              { privateDnsZoneResourceId: privateDnsZones[3].outputs.resourceId } // cognitiveservices
+              { privateDnsZoneResourceId: privateDnsZones[4].outputs.resourceId } // openai
+              { privateDnsZoneResourceId: privateDnsZones[5].outputs.resourceId } // services.ai
+            ]
+          }
+        }
+      ]
+      secretsExportConfiguration: {
+        keyVaultResourceId: keyVault.outputs.resourceId
+        accessKey1Name: m.keySecret
+      }
+      deployments: [
+        {
+          name: m.name
+          model: { format: 'OpenAI', name: m.name, version: m.version }
+          sku: { name: m.skuName, capacity: m.capacity }
+          versionUpgradeOption: 'NoAutoUpgrade'
+        }
+      ]
+    }
+  }
+]
 
 // ---------------------------------------------------------------------------
 // Container Apps environment
@@ -456,53 +558,23 @@ module llmAccessApp 'br/public:avm/res/app/container-app:0.23.1' = if (deployApp
   }
 }
 
-// Envoy's configuration: envoy/envoy.azure.yaml with the placeholders filled in.
+// Envoy's configuration: envoy/envoy.azure.yaml with the __PLACEHOLDERS__ filled in.
 var loginEndpoint = environment().authentication.loginEndpoint // https://login.microsoftonline.com/
 var loginHost = replace(replace(loginEndpoint, 'https://', ''), '/', '')
 var jwtAudiences = join(map(filter([apiAppId, apiIdentifierUri], a => !empty(a)), a => '"${a}"'), ', ')
-var llmBackendTransportSocket = llmBackendTls
-  ? '{ name: envoy.transport_sockets.tls, typed_config: { "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext, sni: "${llmBackendHost}", common_tls_context: { validation_context: { trusted_ca: { filename: /etc/ssl/certs/ca-certificates.crt }, match_typed_subject_alt_names: [ { san_type: DNS, matcher: { exact: "${llmBackendHost}" } } ] } } } }'
-  : '{ name: envoy.transport_sockets.raw_buffer, typed_config: { "@type": type.googleapis.com/envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer } }'
-var upstreamAuthHeader = useUpstreamAuth
-  ? '{ header: { key: "${toLower(upstreamAuthHeaderName)}", value: "%ENVIRONMENT(UPSTREAM_AUTH)%" }, append_action: OVERWRITE_IF_EXISTS_OR_ADD }'
-  : ''
 
-var envoyConfig = replace(
-  replace(
-    replace(
-      replace(
-        replace(
-          replace(
-            replace(
-              replace(
-                replace(
-                  loadTextContent('../envoy/envoy.azure.yaml'),
-                  '__JWT_ISSUER__',
-                  '${loginEndpoint}${tenant().tenantId}/v2.0'
-                ),
-                '__JWT_AUDIENCES__',
-                jwtAudiences
-              ),
-              '__JWKS_URI__',
-              '${loginEndpoint}${tenant().tenantId}/discovery/v2.0/keys'
-            ),
-            '__JWKS_HOST__',
-            loginHost
-          ),
-          '__LLM_ACCESS_HOST__',
-          deployApps ? llmAccessApp!.outputs.fqdn : ''
-        ),
-        '__LLM_BACKEND_HOST__',
-        llmBackendHost
-      ),
-      '__LLM_BACKEND_PORT__',
-      string(llmBackendPort)
-    ),
-    '__LLM_BACKEND_TRANSPORT_SOCKET__',
-    llmBackendTransportSocket
-  ),
-  '__UPSTREAM_AUTH_HEADER__',
-  upstreamAuthHeader
+var envoyPlaceholders = {
+  JWT_ISSUER: '${loginEndpoint}${tenant().tenantId}/v2.0'
+  JWT_AUDIENCES: jwtAudiences
+  JWKS_URI: '${loginEndpoint}${tenant().tenantId}/discovery/v2.0/keys'
+  JWKS_HOST: loginHost
+  LLM_ACCESS_HOST: deployApps ? llmAccessApp!.outputs.fqdn : ''
+}
+var envoyConfig = reduce(
+  // and the Foundry host name of every model: __HOST_<PROVIDER>_<MODEL>__
+  items(union(envoyPlaceholders, toObject(llmModels, m => m.hostPlaceholder, m => m.host))),
+  loadTextContent('../envoy/envoy.azure.yaml'),
+  (config, p) => replace(config, '__${p.key}__', p.value)
 )
 
 var otelAccessLogConfig = loadTextContent('../otel-collector/access-log.yaml')
@@ -516,6 +588,7 @@ var otelExporterConfig = useAzureMonitor
 // in the collector (otel-collector/azure.yaml), sends to Azure Monitor.
 module envoyApp 'br/public:avm/res/app/container-app:0.23.1' = if (deployApps) {
   name: 'envoyApp'
+  dependsOn: [foundry] // the models' API keys must be in Key Vault
   params: {
     name: names.envoyApp
     location: location
@@ -538,15 +611,12 @@ module envoyApp 'br/public:avm/res/app/container-app:0.23.1' = if (deployApps) {
             { name: 'otel-exporter', value: otelExporterConfig }
             { name: 'redis-key', keyVaultUrl: '${keyVault.outputs.uri}secrets/${redisKeySecretName}', identity: 'System' }
           ],
-          useUpstreamAuth
-            ? [
-                {
-                  name: upstreamAuthSecretName
-                  keyVaultUrl: '${keyVault.outputs.uri}secrets/${upstreamAuthSecretName}'
-                  identity: 'System'
-                }
-              ]
-            : []
+          // The models' API keys, written to Key Vault by the Foundry modules.
+          map(llmModels, m => {
+            name: m.keySecret
+            keyVaultUrl: '${keyVault.outputs.uri}secrets/${m.keySecret}'
+            identity: 'System'
+          })
         )
     volumes: bootstrapEnvoy
       ? []
@@ -583,7 +653,8 @@ module envoyApp 'br/public:avm/res/app/container-app:0.23.1' = if (deployApps) {
                 // Secret volumes don't start a new revision: this does, when the configuration changes.
                 { name: 'CONFIG_HASH', value: uniqueString(envoyConfig, otelAccessLogConfig, otelExporterConfig) }
               ],
-              useUpstreamAuth ? [{ name: 'UPSTREAM_AUTH', secretRef: upstreamAuthSecretName }] : []
+              // The models' API keys, read by the routes (%ENVIRONMENT(LLM_KEY_...)%).
+              map(llmModels, m => { name: m.keyEnv, secretRef: m.keySecret })
             )
             volumeMounts: [{ volumeName: 'envoy-config', mountPath: '/etc/envoy-azure' }]
           }
@@ -727,3 +798,11 @@ output llmAccessAppName string = names.llmAccessApp
 output dbInitJobName string = names.dbInitJob
 output postgresServerName string = postgres.outputs.name
 output postgresFqdn string = postgresFqdn
+
+@description('The models: their path on the gateway, provider, deployment and Foundry resource.')
+output llmModels array = map(llmModels, m => {
+  path: '/v1/${m.provider}/${m.name}/'
+  provider: m.provider
+  deployment: m.name
+  foundryName: m.account
+})

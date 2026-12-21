@@ -14,16 +14,14 @@
 #
 # Needs: Azure CLI (signed in, with the containerapp extension), Bicep 0.38 or later
 # (az bicep upgrade), Docker. Parameters come from infra/main.bicepparam, which
-# reads environment variables: LLMGW_ENV, LLM_BACKEND_HOST (required),
-# UPSTREAM_AUTH_HEADER, UPSTREAM_AUTH_VALUE, ENTRA_API_APP_ID, OTLP_LOGS_ENDPOINT,
-# OTLP_DCR_RESOURCE_ID. IMAGE_TAG defaults to the git commit.
+# reads environment variables: LLMGW_ENV, ENTRA_API_APP_ID, OTLP_LOGS_ENDPOINT,
+# OTLP_DCR_RESOURCE_ID. The model providers are set in main.bicepparam (llmProviders). IMAGE_TAG defaults to the git commit.
 set -euo pipefail
 
 rg=${1:?usage: infra/deploy.sh <resource-group> [location]}
 location=${2:-westeurope}
 cd "$(dirname "$0")/.."
 
-: "${LLM_BACKEND_HOST:?set LLM_BACKEND_HOST, for example myresource.openai.azure.com}"
 export LLMGW_ENV=${LLMGW_ENV:-dev}
 if [ -z "${IMAGE_TAG:-}" ]; then
   IMAGE_TAG=$(git rev-parse --short HEAD)
