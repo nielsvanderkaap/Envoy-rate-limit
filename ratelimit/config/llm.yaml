@@ -1,0 +1,6 @@
+# envoyproxy/ratelimit configuration.
+# The limits come from Envoy as a limit override on each descriptor (filled in by the
+# gateway service from PostgreSQL), so no descriptors are configured here. The
+# domain must still exist, and must match `domain` in envoy.yaml.
+domain: llm
+descriptors: []

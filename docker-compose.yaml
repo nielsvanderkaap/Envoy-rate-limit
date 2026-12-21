@@ -1,0 +1,70 @@
+# Local test setup. fake-idp and fake-llm stand in for your OAuth2 server and LLM backend.
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: gateway
+      POSTGRES_PASSWORD: gateway       # local testing only
+      POSTGRES_DB: gateway
+    volumes:
+      - ./gateway-service/migrations/001_schema.sql:/docker-entrypoint-initdb.d/001_schema.sql:ro
+      - ./gateway-service/testing/seed.sql:/docker-entrypoint-initdb.d/900_seed.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "gateway"]
+      interval: 1s
+      retries: 30
+
+  gateway:
+    image: llm-gateway:dev
+    build: ./gateway-service
+    pull_policy: build
+    environment:                       # all settings: gateway-service/.env.example
+      GATEWAY_DATABASE_URL: postgres://gateway:gateway@postgres:5432/gateway
+      GATEWAY_DATABASE_MAX_CONNS: "5"
+      GATEWAY_CACHE_TTL: 2s            # short, so revocation shows up quickly in tests
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  redis:
+    image: redis:7-alpine
+
+  # Stock Envoy rate limit server: counts in Redis, limits come from Envoy as overrides.
+  ratelimit:
+    image: envoyproxy/ratelimit:master # pin a commit tag (e.g. envoyproxy/ratelimit:<sha>) in production
+    command: /bin/ratelimit
+    environment:
+      LOG_LEVEL: warn
+      USE_STATSD: "false"
+      REDIS_SOCKET_TYPE: tcp
+      REDIS_URL: redis:6379
+      RUNTIME_ROOT: /data
+      RUNTIME_SUBDIRECTORY: ratelimit
+      RUNTIME_WATCH_ROOT: "false"
+      # MONTH = calendar month (resets on the 1st, 00:00 UTC). Without it MONTH is a
+      # rolling 30-day window aligned to the Unix epoch.
+      USE_CALENDAR_MONTH_RATE_LIMIT: "true"
+    volumes:
+      - ./ratelimit/config:/data/ratelimit/config:ro
+    depends_on: [redis]
+
+  fake-idp:
+    image: llm-gateway:dev
+    pull_policy: never
+    entrypoint: ["/usr/local/bin/fake-idp"]
+    ports: ["9000:9000"]
+    depends_on: [gateway]              # makes sure the image is built first
+
+  fake-llm:
+    image: llm-gateway:dev
+    pull_policy: never
+    entrypoint: ["/usr/local/bin/fake-llm"]
+    depends_on: [gateway]
+
+  envoy:
+    image: envoyproxy/envoy:dev
+    volumes:
+      - ./envoy/envoy.yaml:/etc/envoy/envoy.yaml:ro
+    ports:
+      - "10000:10000"
+      - "9901:9901"
+    depends_on: [gateway, ratelimit, fake-idp, fake-llm]
