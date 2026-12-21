@@ -1,0 +1,10 @@
+meta {
+  name: 05 Rate limits
+  seq: 5
+}
+
+docs {
+  A new user each run: chat-app gives them a personal bucket with 1000 gpt-4o tokens
+  per month. One call charged 1001 tokens goes through (the budget is checked before the
+  call, charged after the stream); the next one is refused with 429.
+}

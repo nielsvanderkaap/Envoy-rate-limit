@@ -102,6 +102,9 @@ func (s *Server) Check(ctx context.Context, req *authv3.CheckRequest) (*authv3.C
 		"subject":     p.Subject,
 		"auth_method": method,
 	}
+	if p.APIKeyID != "" {
+		meta["api_key_id"] = p.APIKeyID // for the access log; the key itself is never logged
+	}
 
 	if route != "keys" {
 		model := md[nsRequest].GetFields()["model"].GetStringValue()

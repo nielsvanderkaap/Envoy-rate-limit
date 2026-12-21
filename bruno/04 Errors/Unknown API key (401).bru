@@ -1,0 +1,29 @@
+meta {
+  name: Unknown API key (401)
+  type: http
+  seq: 7
+}
+
+post {
+  url: {{gatewayUrl}}/v1/chat/completions
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: GW_doesnotexist
+}
+
+body:json {
+  {
+    "model": "{{model}}",
+    "stream": true
+  }
+}
+
+tests {
+  test("status 401", function () {
+    expect(res.status).to.equal(401);
+    expect(res.body.error.message).to.include("invalid, expired or revoked");
+  });
+}

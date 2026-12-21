@@ -95,6 +95,13 @@ check 204 "$code" "alice revokes her key"
 sleep 2.5   # CACHE_TTL in the test stack
 chat 401 "revoked key is rejected"        gpt-4.1 1 -H "authorization: Bearer $KEY"
 
+echo "== Access logs (OTLP)"
+sleep 1   # the last request's record is written when its stream completes
+stats=$(curl -s localhost:9901/stats)
+stat() { printf '%s\n' "$stats" | grep "^$1: " | cut -d' ' -f2; }
+check "$(stat http.llm.downstream_rq_completed)" "$(stat access_logs.open_telemetry_access_log.logs_written)" "every request produced an OTLP log record"
+check 0 "$(stat access_logs.open_telemetry_access_log.logs_dropped)" "no OTLP log records dropped"
+
 echo
 echo "passed: $pass  failed: $fail"
 [ "$fail" -eq 0 ]

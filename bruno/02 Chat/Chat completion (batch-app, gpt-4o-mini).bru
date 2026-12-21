@@ -1,0 +1,34 @@
+meta {
+  name: Chat completion (batch-app, gpt-4o-mini)
+  type: http
+  seq: 2
+}
+
+post {
+  url: {{gatewayUrl}}/v1/chat/completions
+  body: json
+  auth: bearer
+}
+
+headers {
+  x-fake-tokens: 20
+}
+
+auth:bearer {
+  token: {{batchToken}}
+}
+
+body:json {
+  {
+    "model": "gpt-4o-mini",
+    "stream": true,
+    "messages": [{ "role": "user", "content": "Summarise this" }]
+  }
+}
+
+tests {
+  test("status 200", function () {
+    expect(res.status).to.equal(200);
+    expect(res.body).to.include('"total_tokens":20');
+  });
+}

@@ -1,0 +1,44 @@
+meta {
+  name: Chat completion (API key)
+  type: http
+  seq: 3
+}
+
+post {
+  url: {{gatewayUrl}}/v1/chat/completions
+  body: json
+  auth: bearer
+}
+
+headers {
+  x-fake-tokens: 30
+}
+
+auth:bearer {
+  token: {{apiKey}}
+}
+
+body:json {
+  {
+    "model": "{{model}}",
+    "stream": true,
+    "messages": [{ "role": "user", "content": "Hello" }]
+  }
+}
+
+tests {
+  test("status 200", function () {
+    expect(res.status).to.equal(200);
+    expect(res.body).to.include('"total_tokens":30');
+  });
+  
+  test("same bucket as the user, key not passed on", function () {
+    expect(res.headers["x-backend-saw-bucket"]).to.equal("00000000-0000-0000-0000-00000000a001");
+    expect(res.headers["x-backend-saw-authorization"]).to.equal("false");
+  });
+}
+
+docs {
+  API keys are only accepted as `Authorization: Bearer GW_...`. The call counts against
+  the bucket of the user who created the key, and is logged with `api_key.id`.
+}

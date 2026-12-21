@@ -1,0 +1,41 @@
+meta {
+  name: OTLP access log stats
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{envoyAdminUrl}}/stats?filter=^(http\.llm\.downstream_rq_completed|access_logs\.open_telemetry_access_log\..*)$
+  body: none
+  auth: none
+}
+
+params:query {
+  filter: ^(http\.llm\.downstream_rq_completed|access_logs\.open_telemetry_access_log\..*)$
+}
+
+script:pre-request {
+  // The previous request's record is written when its stream completes.
+  await bru.sleep(1000);
+}
+
+tests {
+  function stat(name) {
+    const m = res.body.match(new RegExp("^" + name.replace(/\./g, "\\.") + ": (\\d+)$", "m"));
+    return m ? Number(m[1]) : undefined;
+  }
+
+  test("every request produced an OTLP log record", function () {
+    expect(stat("access_logs.open_telemetry_access_log.logs_written"))
+      .to.equal(stat("http.llm.downstream_rq_completed"));
+  });
+
+  test("no records dropped", function () {
+    expect(stat("access_logs.open_telemetry_access_log.logs_dropped")).to.equal(0);
+  });
+}
+
+docs {
+  Envoy's counters for the OpenTelemetry access logger, since Envoy started. To see the
+  records themselves: `docker compose -p llmgw logs -f otel-collector`.
+}

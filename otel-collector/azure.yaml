@@ -1,0 +1,59 @@
+# Production: forwards Envoy's access logs to Azure Monitor (Log Analytics) with
+# Azure Monitor's native OTLP ingestion. Envoy sends OTLP/gRPC to this collector;
+# the collector sends OTLP/HTTP to the data collection rule (DCR).
+#
+# Azure setup (see README, "Access logs"):
+#   - An Application Insights resource with OTLP support on (creates the DCE, DCR and
+#     Log Analytics workspace), or a DCE + DCR you create yourself.
+#   - The collector's identity has "Monitoring Metrics Publisher" on the DCR.
+#
+# Environment:
+#   AZURE_MONITOR_LOGS_ENDPOINT  https://<logs-dce-domain>/datacollectionRules/<dcr-immutable-id>/streams/Microsoft-OTLP-Logs/otlp/v1/logs
+#                                (Application Insights > Overview > OTLP Connection Info)
+#
+# Run with access-log.yaml as a second config file:
+#   otelcol-contrib --config=/etc/otelcol/access-log.yaml --config=/etc/otelcol/azure.yaml
+# Needs otelcol-contrib 0.148.0 or later (azure_auth with managed_identity).
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+  batch: {}
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+  azure_auth:
+    # Managed identity on Azure (VM, VMSS, Container Apps, AKS). For workload
+    # identity or a service principal, see the azure_auth extension's README.
+    managed_identity: {}
+    scopes:
+      - https://monitor.azure.com/.default
+
+exporters:
+  otlp_http/azuremonitor:
+    logs_endpoint: ${env:AZURE_MONITOR_LOGS_ENDPOINT}
+    auth:
+      authenticator: azure_auth
+    # Keep logs while Azure is unreachable (in memory; lost on restart).
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 10m
+    sending_queue:
+      enabled: true
+      queue_size: 10000
+
+service:
+  extensions: [health_check, azure_auth]
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, transform/access_log, batch]
+      exporters: [otlp_http/azuremonitor]

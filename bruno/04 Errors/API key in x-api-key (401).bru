@@ -1,0 +1,29 @@
+meta {
+  name: API key in x-api-key (401)
+  type: http
+  seq: 8
+}
+
+post {
+  url: {{gatewayUrl}}/v1/chat/completions
+  body: json
+  auth: none
+}
+
+headers {
+  x-api-key: GW_doesnotexist
+}
+
+body:json {
+  {
+    "model": "{{model}}",
+    "stream": true
+  }
+}
+
+tests {
+  test("status 401, pointing at the Authorization header", function () {
+    expect(res.status).to.equal(401);
+    expect(res.body.error.message).to.include("Authorization header");
+  });
+}

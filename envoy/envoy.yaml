@@ -28,7 +28,63 @@ static_resources:
               "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
               log_format:
                 text_format_source:
-                  inline_string: "[%START_TIME%] %REQ(:METHOD)% %REQ(:PATH)% status=%RESPONSE_CODE% flags=%RESPONSE_FLAGS% auth=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:auth_method)% app=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:client_app)% sub=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:subject)% bucket=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:bucket)% model=%DYNAMIC_METADATA(llm.request:model)% tokens=%DYNAMIC_METADATA(llm.usage:total_tokens)%\n"
+                  inline_string: "[%START_TIME%] %REQ(:METHOD)% %REQ(:PATH)% status=%RESPONSE_CODE% flags=%RESPONSE_FLAGS% auth=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:auth_method)% app=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:client_app)% sub=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:subject)% key=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:api_key_id)% bucket=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:bucket)% model=%DYNAMIC_METADATA(llm.request:model)% tokens=%DYNAMIC_METADATA(llm.usage:total_tokens)%\n"
+          # One OTLP log record per request, sent to the OpenTelemetry Collector
+          # (cluster otel_collector). Written when the request completes, so a
+          # streamed response's token usage is included. The record's timestamp is
+          # the request start time. Values that are not available (for example no
+          # API key on an OAuth2 call, or no identity on a request refused before
+          # ext_authz) are left out or empty.
+          - name: envoy.access_loggers.open_telemetry
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.access_loggers.open_telemetry.v3.OpenTelemetryAccessLogConfig
+              log_name: llm_gateway_requests
+              grpc_service:
+                envoy_grpc: { cluster_name: otel_collector }
+                timeout: 2s
+              resource_attributes:
+                values:
+                - key: service.name
+                  value: { string_value: llm-gateway }
+              body:
+                string_value: "%REQ(:METHOD)% %REQ(:PATH)% %RESPONSE_CODE%"
+              attributes:
+                values:
+                # time: the request start; the record timestamp carries it too.
+                - key: request.start_time
+                  value: { string_value: "%START_TIME(%Y-%m-%dT%H:%M:%S.%3fZ)%" }
+                - key: request.duration_ms
+                  value: { string_value: "%DURATION%" }
+                # client: the OAuth2 client application, and the caller's address.
+                - key: client.app_id
+                  value: { string_value: "%DYNAMIC_METADATA(envoy.filters.http.ext_authz:client_app)%" }
+                - key: client.address
+                  value: { string_value: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%" }
+                # user: the sub claim (for an API key: the sub of the user who created it).
+                - key: user.sub
+                  value: { string_value: "%DYNAMIC_METADATA(envoy.filters.http.ext_authz:subject)%" }
+                - key: auth.method
+                  value: { string_value: "%DYNAMIC_METADATA(envoy.filters.http.ext_authz:auth_method)%" }
+                # api-key: the key's ID (api_keys.id), never the key itself.
+                - key: api_key.id
+                  value: { string_value: "%DYNAMIC_METADATA(envoy.filters.http.ext_authz:api_key_id)%" }
+                - key: bucket.id
+                  value: { string_value: "%DYNAMIC_METADATA(envoy.filters.http.ext_authz:bucket)%" }
+                - key: gen_ai.request.model
+                  value: { string_value: "%DYNAMIC_METADATA(llm.request:model)%" }
+                # consumed tokens: usage.total_tokens from the last SSE event.
+                - key: gen_ai.usage.total_tokens
+                  value: { string_value: "%DYNAMIC_METADATA(llm.usage:total_tokens)%" }
+                - key: http.request.method
+                  value: { string_value: "%REQ(:METHOD)%" }
+                - key: url.path
+                  value: { string_value: "%REQ(:PATH)%" }
+                - key: http.response.status_code
+                  value: { string_value: "%RESPONSE_CODE%" }
+                - key: envoy.response_flags
+                  value: { string_value: "%RESPONSE_FLAGS%" }
+                - key: request.id
+                  value: { string_value: "%REQ(X-REQUEST-ID)%" }
 
           route_config:
             name: llm
@@ -220,6 +276,22 @@ static_resources:
       endpoints:
       - lb_endpoints:
         - endpoint: { address: { socket_address: { address: gateway, port_value: 8080 } } }
+
+  # OpenTelemetry Collector, OTLP/gRPC. Local: the otel-collector service in
+  # docker-compose.yaml. Production: a collector that exports to Azure Log Analytics
+  # (see otel-collector/azure.yaml).
+  - name: otel_collector
+    type: STRICT_DNS
+    connect_timeout: 2s
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        explicit_http_config: { http2_protocol_options: {} }
+    load_assignment:
+      cluster_name: otel_collector
+      endpoints:
+      - lb_endpoints:
+        - endpoint: { address: { socket_address: { address: otel-collector, port_value: 4317 } } }
 
   - name: idp
     type: STRICT_DNS

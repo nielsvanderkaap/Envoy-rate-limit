@@ -1,0 +1,45 @@
+meta {
+  name: Create API key
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{gatewayUrl}}/v1/api-keys
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{accessToken}}
+}
+
+body:json {
+  {
+    "name": "bruno",
+    "expires_in_days": 1
+  }
+}
+
+script:post-response {
+  if (res.status === 201) {
+    bru.setVar("apiKey", res.body.key);
+    bru.setVar("apiKeyId", res.body.id);
+  }
+}
+
+tests {
+  test("status 201", function () {
+    expect(res.status).to.equal(201);
+  });
+
+  test("returns the key once, starting with GW_", function () {
+    expect(res.body.key).to.match(/^GW_/);
+    expect(res.body.id).to.be.a("string").and.not.be.empty;
+  });
+}
+
+docs {
+  Needs an OAuth2 token. The key is only shown in this response; it's stored as
+  `apiKey`, its ID as `apiKeyId`.
+}

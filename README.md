@@ -127,11 +127,49 @@ Envoy and the rate limit server run in one container, built by [`envoy/Dockerfil
 - **Versions:** build arguments `ENVOY_IMAGE` and `RATELIMIT_IMAGE` pick the two source images; pin both in production.
 - **Scaling:** each Envoy replica gets its own rate limit server, and they all share the counters in Redis, so limits stay global across replicas.
 
+## Access logs (OpenTelemetry)
+
+Envoy writes one OTLP log record per request, including requests that are refused (401, 403, 429). It sends the records over OTLP/gRPC to an OpenTelemetry Collector (cluster `otel_collector`, `otel-collector:4317`). The record is written when the request completes, so a streamed response's token usage is included. Envoy also keeps writing its access log line to stdout.
+
+| Attribute | Value | Source |
+|---|---|---|
+| record timestamp, `request.start_time` | when the request started (UTC) | Envoy |
+| `request.duration_ms` | int | Envoy |
+| `client.app_id` | OAuth2 client application | ext_authz `client_app` |
+| `client.address` | caller's IP address | Envoy |
+| `user.sub` | `sub` claim; for an API key, the `sub` of the user who created it | ext_authz `subject` |
+| `auth.method` | `oauth2` or `api_key` | ext_authz |
+| `api_key.id` | `api_keys.id` of the key used. The key itself is never logged. | ext_authz `api_key_id` |
+| `bucket.id` | bucket the request counts against | ext_authz |
+| `gen_ai.request.model` | model from the request body | `json_to_metadata` |
+| `gen_ai.usage.total_tokens` | int, `usage.total_tokens` from the last SSE event | `sse_to_metadata` |
+| `http.request.method`, `url.path`, `http.response.status_code`, `envoy.response_flags`, `request.id` | request details | Envoy |
+
+The resource has `service.name=llm-gateway` and `log_name=llm_gateway_requests`. An attribute without a value is left out: no `api_key.id` on OAuth2 calls, no identity on requests refused before ext_authz, no tokens on errors or non-streamed responses.
+
+**Collector configuration** ([`otel-collector/`](otel-collector/)):
+- `access-log.yaml`: shared by both setups, loaded as an extra `--config`. A `transform` processor drops the `-` Envoy writes for missing values, turns the numbers into integers and sets the observed time.
+- `local.yaml`: local testing. Receives OTLP/gRPC and prints every record (`debug` exporter). `docker compose -p llmgw logs -f otel-collector` shows them.
+- `azure.yaml`: production. Sends the records to Azure Monitor's native OTLP ingestion, which stores them in a Log Analytics workspace. Run it as `otelcol-contrib --config=access-log.yaml --config=azure.yaml`, with otelcol-contrib 0.148.0 or later.
+
+**Azure setup for production:**
+1. Create an Application Insights resource with **OTLP support** turned on. This creates the data collection endpoint (DCE), the data collection rule (DCR) and the Log Analytics workspace. Alternatively, create the DCE and DCR yourself; see Microsoft's [OTLP ingestion](https://learn.microsoft.com/en-us/azure/azure-monitor/fundamentals/opentelemetry-protocol-ingestion) page.
+2. Give the collector's managed identity the **Monitoring Metrics Publisher** role on the DCR.
+3. Set `AZURE_MONITOR_LOGS_ENDPOINT` on the collector to the logs endpoint from **Overview > OTLP Connection Info**:
+   `https://<dce-domain>/datacollectionRules/<dcr-immutable-id>/streams/Microsoft-OTLP-Logs/otlp/v1/logs`.
+4. Point Envoy's `otel_collector` cluster at the collector (address and port 4317 in `envoy.yaml`).
+
+For a service principal or workload identity instead of a managed identity, change the `azure_auth` extension in `azure.yaml` (see its README in opentelemetry-collector-contrib).
+
+**Delivery:** the records are not persisted on the way. Envoy buffers them in memory and drops them if the collector can't be reached. The `access_logs.open_telemetry_access_log.logs_dropped` stat counts the dropped ones. The collector retries towards Azure for up to 10 minutes from an in-memory queue, so records are lost if it restarts during an outage.
+
 ## Files
 
 - `envoy/envoy.yaml`: filters, routes and the three rate limit rules.
 - `envoy/Dockerfile`, `envoy/start.sh`: the Envoy image with the rate limit server added.
 - `envoy/ratelimit/llm.yaml`: rate limit server domain (no descriptors), built into the image.
+- `otel-collector/`: OpenTelemetry Collector configuration for the access logs (local and Azure).
+- `bruno/`: Bruno collection with test requests.
 - `gateway-service/migrations/001_schema.sql`: configuration tables.
 - `gateway-service/internal/authz`: ext_authz (JWT claims or API key → bucket, model check, limit metadata).
 - `gateway-service/internal/apikeys`: API key endpoints.
@@ -148,7 +186,18 @@ bash gateway-service/testing/e2e.sh
 docker compose -p llmgw down -v
 ```
 
-`e2e.sh` runs 37 checks: authentication failures, model access, OAuth2 and API key calls, the `GW_` prefix, API keys refused outside the Authorization header, credential stripping, a monthly token budget shared by two users and an API key, a monthly request limit, the reset at the start of next month, the `'*'` fallback, forged `x-gw-*` headers, and key list/revoke. All passed on 2026-12-21 with `envoyproxy/envoy:dev` and `envoyproxy/ratelimit:master`. Run it on a fresh stack (`down -v`): the counters last the whole month.
+`e2e.sh` runs 39 checks: authentication failures, model access, OAuth2 and API key calls, the `GW_` prefix, API keys refused outside the Authorization header, credential stripping, a monthly token budget shared by two users and an API key, a monthly request limit, the reset at the start of next month, the `'*'` fallback, forged `x-gw-*` headers, key list/revoke, and one OTLP log record per request with none dropped. All passed on 2026-12-21 with `envoyproxy/envoy:dev` (1.41.0-dev), `envoyproxy/ratelimit:master` and `otel/opentelemetry-collector-contrib:0.167.0`. Run it on a fresh stack (`down -v`): the counters last the whole month.
+
+### Bruno collection
+
+[`bruno/`](bruno/) is a [Bruno](https://www.usebruno.com/) collection with the same flows as requests you can send by hand: tokens, chat calls, API key create/use/list/revoke, error cases, a token budget running out, and the OTLP access log counters. Open the folder in Bruno and pick the **local** environment, or run it from the command line:
+
+```sh
+cd bruno
+npx @usebruno/cli run --env local
+```
+
+It can be run repeatedly on the same stack: chat calls use gpt-4.1 (chat-app's large `'*'` budget), and the rate limit folder uses a new user each run. 32 tests passed on 2026-12-21 with `@usebruno/cli` 4.4.0.
 
 ## Known behaviour and limits
 

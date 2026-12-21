@@ -41,6 +41,15 @@ services:
     entrypoint: ["/usr/local/bin/fake-llm"]
     depends_on: [gateway]
 
+  # Receives Envoy's access logs (OTLP/gRPC) and prints them. Production uses
+  # otel-collector/azure.yaml, which sends them to Azure Log Analytics.
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.167.0
+    command: ["--config=/etc/otelcol/access-log.yaml", "--config=/etc/otelcol/local.yaml"]
+    volumes:
+      - ./otel-collector/access-log.yaml:/etc/otelcol/access-log.yaml:ro
+      - ./otel-collector/local.yaml:/etc/otelcol/local.yaml:ro
+
   # Envoy plus the stock Envoy rate limit server (envoyproxy/ratelimit), which counts
   # in Redis and gets its limits from Envoy as overrides. See envoy/Dockerfile.
   envoy:
@@ -55,4 +64,4 @@ services:
     ports:
       - "10000:10000"
       - "9901:9901"
-    depends_on: [gateway, redis, fake-idp, fake-llm]
+    depends_on: [gateway, redis, fake-idp, fake-llm, otel-collector]

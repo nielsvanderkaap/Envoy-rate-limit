@@ -1,0 +1,28 @@
+# Shared by local.yaml and azure.yaml: loaded as an extra --config file, which the
+# collector merges with the main one. Tidies Envoy's access log records:
+#   - Envoy writes "-" for a value it doesn't have (no API key on an OAuth2 call, no
+#     identity on a request refused before ext_authz, no tokens on an error): drop it.
+#   - Envoy sends every attribute as a string: make the numbers integers.
+#   - Envoy leaves the observed time and three resource attributes empty.
+processors:
+  transform/access_log:
+    error_mode: ignore
+    log_statements:
+    - statements:
+      - delete_key(resource.attributes, "zone_name") where resource.attributes["zone_name"] == ""
+      - delete_key(resource.attributes, "cluster_name") where resource.attributes["cluster_name"] == ""
+      - delete_key(resource.attributes, "node_name") where resource.attributes["node_name"] == ""
+    - statements:
+      - delete_key(log.attributes, "client.app_id") where log.attributes["client.app_id"] == "-"
+      - delete_key(log.attributes, "user.sub") where log.attributes["user.sub"] == "-"
+      - delete_key(log.attributes, "auth.method") where log.attributes["auth.method"] == "-"
+      - delete_key(log.attributes, "api_key.id") where log.attributes["api_key.id"] == "-"
+      - delete_key(log.attributes, "bucket.id") where log.attributes["bucket.id"] == "-"
+      - delete_key(log.attributes, "gen_ai.request.model") where log.attributes["gen_ai.request.model"] == "-"
+      - delete_key(log.attributes, "gen_ai.usage.total_tokens") where log.attributes["gen_ai.usage.total_tokens"] == "-"
+      - delete_key(log.attributes, "envoy.response_flags") where log.attributes["envoy.response_flags"] == "-"
+      - delete_key(log.attributes, "request.id") where log.attributes["request.id"] == "-"
+      - set(log.attributes["gen_ai.usage.total_tokens"], Int(log.attributes["gen_ai.usage.total_tokens"])) where log.attributes["gen_ai.usage.total_tokens"] != nil
+      - set(log.attributes["request.duration_ms"], Int(log.attributes["request.duration_ms"])) where log.attributes["request.duration_ms"] != nil
+      - set(log.attributes["http.response.status_code"], Int(log.attributes["http.response.status_code"])) where log.attributes["http.response.status_code"] != nil
+      - set(log.observed_time, Now()) where log.observed_time_unix_nano == 0

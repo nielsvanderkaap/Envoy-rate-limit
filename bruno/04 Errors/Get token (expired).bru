@@ -1,0 +1,27 @@
+meta {
+  name: Get token (expired)
+  type: http
+  seq: 5
+}
+
+get {
+  url: {{idpUrl}}/token?client_id={{clientId}}&sub={{user}}&ttl=-120
+  body: none
+  auth: none
+}
+
+params:query {
+  client_id: {{clientId}}
+  sub: {{user}}
+  ttl: -120
+}
+
+script:post-response {
+  bru.setVar("expiredToken", res.body.access_token);
+}
+
+tests {
+  test("status 200", function () {
+    expect(res.status).to.equal(200);
+  });
+}

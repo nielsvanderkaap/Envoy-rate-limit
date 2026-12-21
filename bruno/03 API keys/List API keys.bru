@@ -1,0 +1,27 @@
+meta {
+  name: List API keys
+  type: http
+  seq: 2
+}
+
+get {
+  url: {{gatewayUrl}}/v1/api-keys
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{accessToken}}
+}
+
+tests {
+  test("lists the new key", function () {
+    expect(res.status).to.equal(200);
+    const ids = res.body.data.map(function (k) { return k.id; });
+    expect(ids).to.include(bru.getVar("apiKeyId"));
+  });
+
+  test("does not reveal the key", function () {
+    expect(JSON.stringify(res.body)).to.not.include(bru.getVar("apiKey"));
+  });
+}

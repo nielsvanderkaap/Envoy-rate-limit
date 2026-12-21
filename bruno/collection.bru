@@ -1,0 +1,28 @@
+docs {
+  # LLM gateway test requests
+
+  Requests against the local docker compose stack (`docker compose -p llmgw up -d --build`).
+  Select the **local** environment.
+
+  - **01 Tokens** gets access tokens from the fake IdP and stores them in runtime variables.
+    Run it first; the other folders use `accessToken` and `batchToken`.
+  - **02 Chat**: streamed chat completions with an OAuth2 token.
+  - **03 API keys**: create, use, list and revoke an API key. Run the folder in order.
+  - **04 Errors**: authentication and model errors.
+  - **05 Rate limits**: a fresh user per run uses up a monthly token budget.
+  - **06 Access logs**: Envoy's OTLP access log counters.
+
+  Run all of it with the runner, or from the command line:
+
+  ```sh
+  cd bruno
+  npx @usebruno/cli run --env local
+  ```
+
+  Every folder can be run again on the same stack. Chat calls use `{{model}}` (gpt-4.1),
+  which falls under chat-app's large `'*'` budget; gpt-4o has only 5 requests and 1000
+  tokens per month per bucket, and e2e.sh uses those up for alice and bob.
+
+  The fake LLM streams an OpenAI-style SSE response; the `x-fake-tokens` header picks
+  `usage.total_tokens`.
+}

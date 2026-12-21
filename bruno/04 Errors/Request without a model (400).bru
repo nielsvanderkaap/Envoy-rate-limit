@@ -1,0 +1,28 @@
+meta {
+  name: Request without a model (400)
+  type: http
+  seq: 10
+}
+
+post {
+  url: {{gatewayUrl}}/v1/chat/completions
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{accessToken}}
+}
+
+body:json {
+  {
+    "stream": true
+  }
+}
+
+tests {
+  test("status 400", function () {
+    expect(res.status).to.equal(400);
+    expect(res.body.error.type).to.equal("invalid_request_error");
+  });
+}

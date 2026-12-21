@@ -1,0 +1,32 @@
+meta {
+  name: Get token (chat-app user)
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{idpUrl}}/token?client_id={{clientId}}&sub={{user}}
+  body: none
+  auth: none
+}
+
+params:query {
+  client_id: {{clientId}}
+  sub: {{user}}
+}
+
+script:post-response {
+  bru.setVar("accessToken", res.body.access_token);
+}
+
+tests {
+  test("returns an access token", function () {
+    expect(res.status).to.equal(200);
+    expect(res.body.access_token).to.be.a("string").and.not.be.empty;
+  });
+}
+
+docs {
+  Access token for `{{user}}` of `{{clientId}}` (alice of chat-app: the team-a bucket).
+  Stored as `accessToken`.
+}
