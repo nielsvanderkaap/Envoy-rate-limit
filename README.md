@@ -145,6 +145,7 @@ Envoy writes one OTLP log record per request, including requests that are refuse
 | `gen_ai.request.model` | model from the request body | `json_to_metadata` |
 | `gen_ai.usage.total_tokens` | int, `usage.total_tokens` from the last SSE event | `sse_to_metadata` |
 | `http.request.method`, `url.path`, `http.response.status_code`, `envoy.response_flags`, `request.id` | request details | Envoy |
+| `upstream.url` | full URL the request was forwarded to: scheme, the `Host` header Envoy sent (for a model, the Foundry resource) and the rewritten path with its query string. Left out when nothing was forwarded. | Envoy (CEL) |
 
 The resource has `service.name=llm-gateway` and `log_name=llm_gateway_requests`. An attribute without a value is left out: no `api_key.id` on OAuth2 calls, no identity on requests refused before ext_authz, no tokens on errors or non-streamed responses.
 

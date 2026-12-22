@@ -74,6 +74,13 @@ static_resources:
               "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
               log_format:
                 omit_empty_values: true
+                # The CEL formatter builds upstream.url; Envoy only allows string
+                # concatenation in CEL when it is switched on.
+                formatters: &cel_formatters
+                - name: envoy.formatter.cel
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.formatter.cel.v3.Cel
+                    cel_config: { enable_string_concat: true }
                 # The same fields as the OTLP record's attributes.
                 json_format:
                   log_name: llm_gateway_requests
@@ -89,6 +96,7 @@ static_resources:
                   gen_ai.usage.total_tokens: "%DYNAMIC_METADATA(llm.usage:total_tokens)%"
                   http.request.method: "%REQ(:METHOD)%"
                   url.path: "%REQ(X-ENVOY-ORIGINAL-PATH?:PATH)%"
+                  upstream.url: "%CEL(upstream.address != '' ? (has(upstream.tls_version) && upstream.tls_version != '' ? 'https://' : 'http://') + request.host + request.path : '')%"
                   http.response.status_code: "%RESPONSE_CODE%"
                   envoy.response_flags: "%RESPONSE_FLAGS%"
                   request.id: "%REQ(X-REQUEST-ID)%"
@@ -106,6 +114,7 @@ static_resources:
               grpc_service:
                 envoy_grpc: { cluster_name: otel_collector }
                 timeout: 2s
+              formatters: *cel_formatters
               resource_attributes:
                 values:
                 - key: service.name
@@ -144,6 +153,12 @@ static_resources:
                 # url.path: as the client sent it (before the rewrite to the provider's path).
                 - key: url.path
                   value: { string_value: "%REQ(X-ENVOY-ORIGINAL-PATH?:PATH)%" }
+                # upstream.url: the full URL the request was forwarded to: scheme, the
+                # Host header Envoy sent (for a model: the Foundry resource, after
+                # auto_host_rewrite) and the rewritten path with its query string. Left
+                # out when nothing was forwarded (refused, rate limited, no route).
+                - key: upstream.url
+                  value: { string_value: "%CEL(upstream.address != '' ? (has(upstream.tls_version) && upstream.tls_version != '' ? 'https://' : 'http://') + request.host + request.path : '')%" }
                 - key: http.response.status_code
                   value: { string_value: "%RESPONSE_CODE%" }
                 - key: envoy.response_flags

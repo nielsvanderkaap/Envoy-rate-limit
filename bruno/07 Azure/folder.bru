@@ -16,7 +16,8 @@ docs {
 
   ```sh
   cd bruno
-  npx @usebruno/cli run "07 Azure" --env azure
+  npx @usebruno/cli run "07 Azure" --env azure      # these requests
+  npx @usebruno/cli run "07 Azure" -r --env azure   # and every model (Models)
   ```
 
   The environment file `environments/azure.bru` is not in git (it holds a client

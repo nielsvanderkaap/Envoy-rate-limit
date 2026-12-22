@@ -22,6 +22,7 @@ processors:
       - delete_key(log.attributes, "gen_ai.usage.total_tokens") where log.attributes["gen_ai.usage.total_tokens"] == "-"
       - delete_key(log.attributes, "envoy.response_flags") where log.attributes["envoy.response_flags"] == "-"
       - delete_key(log.attributes, "request.id") where log.attributes["request.id"] == "-"
+      - delete_key(log.attributes, "upstream.url") where log.attributes["upstream.url"] == "-" or log.attributes["upstream.url"] == ""
       - set(log.attributes["gen_ai.usage.total_tokens"], Int(log.attributes["gen_ai.usage.total_tokens"])) where log.attributes["gen_ai.usage.total_tokens"] != nil
       - set(log.attributes["request.duration_ms"], Int(log.attributes["request.duration_ms"])) where log.attributes["request.duration_ms"] != nil
       - set(log.attributes["http.response.status_code"], Int(log.attributes["http.response.status_code"])) where log.attributes["http.response.status_code"] != nil
