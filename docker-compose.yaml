@@ -8,6 +8,7 @@ services:
       POSTGRES_DB: access
     volumes:
       - ./llm-access/migrations/001_schema.sql:/docker-entrypoint-initdb.d/001_schema.sql:ro
+      - ./llm-access/migrations/002_admin.sql:/docker-entrypoint-initdb.d/002_admin.sql:ro
       - ./llm-access/testing/seed.sql:/docker-entrypoint-initdb.d/900_seed.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "access"]

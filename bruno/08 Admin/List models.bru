@@ -1,0 +1,23 @@
+meta {
+  name: List models
+  type: http
+  seq: 4
+}
+
+get {
+  url: {{gatewayUrl}}/v1/admin/models
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{adminToken}}
+}
+
+tests {
+  test("lists bruno-model", function () {
+    expect(res.status).to.equal(200);
+    const ids = res.body.data.map(function (m) { return m.id; });
+    expect(ids).to.include("bruno-model");
+  });
+}

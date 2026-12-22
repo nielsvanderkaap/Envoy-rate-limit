@@ -1,7 +1,7 @@
 // Command fake-idp stands in for the OAuth2 authorization server in the local test setup.
 // It serves a JWKS and mints RS256 access tokens on request:
 //
-//	GET /token?client_id=chat-app&sub=alice[&aud=...][&ttl=3600]
+//	GET /token?client_id=chat-app&sub=alice[&roles=Gateway.User,Gateway.Admin][&aud=...][&ttl=3600]
 //
 // Never expose it: it signs a token for anyone who asks.
 package main
@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -60,6 +61,9 @@ func main() {
 		}
 		if c := q.Get("client_id"); c != "" {
 			claims["client_id"] = c
+		}
+		if r := q.Get("roles"); r != "" {
+			claims["roles"] = strings.Split(r, ",") // like Entra's app roles
 		}
 		t := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
 		t.Header["kid"] = kid

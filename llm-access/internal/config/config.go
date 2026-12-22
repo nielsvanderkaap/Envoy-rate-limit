@@ -41,6 +41,15 @@ type Auth struct {
 	// Give users without a bucket mapping a personal bucket on first use.
 	// When false, they are refused with 403.
 	AutoCreateBuckets bool `env:"ACCESS_AUTH_AUTO_CREATE_BUCKETS"`
+	// JWT claim with the caller's roles (Entra app roles): a list, or a
+	// space-separated string.
+	RolesClaim string `env:"ACCESS_AUTH_ROLES_CLAIM"`
+	// Role value of administrators: the admin API (models, client applications,
+	// limits, everyone's API keys).
+	AdminRole string `env:"ACCESS_AUTH_ADMIN_ROLE"`
+	// Role value of users who may manage their own API keys, for client
+	// applications that allow self-service.
+	UserRole string `env:"ACCESS_AUTH_USER_ROLE"`
 }
 
 type Cache struct {
@@ -59,6 +68,9 @@ func Default() Config {
 		Auth: Auth{
 			ClientIDClaims:    []string{"client_id", "azp"},
 			AutoCreateBuckets: true,
+			RolesClaim:        "roles",
+			AdminRole:         "Gateway.Admin",
+			UserRole:          "Gateway.User",
 		},
 		Cache: Cache{
 			TTL:            30 * time.Second,
@@ -174,6 +186,9 @@ func (c Config) validate() error {
 	}
 	if len(c.Auth.ClientIDClaims) == 0 {
 		errs = append(errs, errors.New("ACCESS_AUTH_CLIENT_ID_CLAIMS needs at least one claim"))
+	}
+	if c.Auth.AdminRole == c.Auth.UserRole {
+		errs = append(errs, errors.New("ACCESS_AUTH_ADMIN_ROLE and ACCESS_AUTH_USER_ROLE must differ"))
 	}
 	if c.Cache.TTL <= 0 {
 		errs = append(errs, errors.New("ACCESS_CACHE_TTL must be positive"))

@@ -12,7 +12,9 @@ docs {
   - **05 Rate limits**: a fresh user per run uses up a monthly token budget.
   - **06 Access logs**: Envoy's OTLP access log counters.
   - **07 Azure**: the Azure deployment, with the **azure** environment (not in git; see
-    the folder's docs). Skipped in other environments; folders 01 to 06 are local only.
+    the folder's docs). Skipped in other environments; the other folders are local only.
+  - **08 Admin**: the admin API (`Gateway.Admin` role): a model with a global limit,
+    chat-app's limits for it, and an API key an administrator creates for a user.
 
   Run all of it with the runner, or from the command line:
 

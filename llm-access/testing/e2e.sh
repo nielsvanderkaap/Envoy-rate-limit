@@ -29,10 +29,26 @@ check() { # want got desc
 
 hdr() { printf '%s' "$LAST_HEADERS" | tr -d '\r' | grep -i "^$1:" | head -1 | cut -d' ' -f2-; }
 
-ALICE=$(token chat-app alice)
-BOB=$(token chat-app bob)
+# req <method> <path> <token or ""> [json body]: sets CODE and BODY.
+req() {
+  local args=(-s -w '\n%{http_code}' -X "$1" "$GW$2")
+  [ -n "$3" ] && args+=(-H "authorization: Bearer $3")
+  [ -n "${4:-}" ] && args+=(-H 'content-type: application/json' -d "$4")
+  local out; out=$(curl "${args[@]}")
+  CODE=$(printf '%s' "$out" | tail -1)
+  BODY=$(printf '%s' "$out" | sed '$d')
+}
+has() { # want(yes|no) needle desc: does BODY contain needle?
+  case "$BODY" in *"$2"*) check "$1" yes "$3";; *) check "$1" no "$3";; esac
+}
+field() { printf '%s' "$BODY" | sed -E "s/.*\"$1\":\"([^\"]+)\".*/\1/"; }
+
+ALICE=$(token chat-app alice '&roles=Gateway.User')   # the user role: self-service API keys
+BOB=$(token chat-app bob '&roles=Gateway.User')
 CAROL=$(token chat-app carol)
 BATCH=$(token batch-app svc-1)
+# The admin's token is for an unregistered client (an admin tool): that's allowed.
+ADMIN=$(token admin-portal root '&roles=Gateway.Admin')
 
 echo "== Authentication"
 chat 401 "no credentials"                 gpt-4o 1
@@ -94,6 +110,131 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$GW/v1/api-keys/$KEY_ID
 check 204 "$code" "alice revokes her key"
 sleep 2.5   # CACHE_TTL in the test stack
 chat 401 "revoked key is rejected"        gpt-4.1 1 -H "authorization: Bearer $KEY"
+
+echo "== Self-service needs the user role and a client that allows it"
+req POST /v1/api-keys "$CAROL" '{"name":"x"}'
+check 403 "$CODE" "carol has no user role"
+req POST /v1/api-keys "$(token batch-app svc-1 '&roles=Gateway.User')" '{"name":"x"}'
+check 403 "$CODE" "batch-app does not allow self-service"
+
+echo "== Admin API: access"
+req GET /v1/admin/models ""
+check 401 "$CODE" "no token"
+req GET /v1/admin/models "GW_doesnotexist"
+check 401 "$CODE" "an API key"
+req GET /v1/admin/models "$ALICE"
+check 403 "$CODE" "the user role is not enough"
+req GET /v1/admin/models "$ADMIN"
+check 200 "$CODE" "admin lists models"
+has yes '"id":"gpt-4o"' "gpt-4o is registered"
+
+echo "== Admin API: models"
+req PUT /v1/admin/models/gpt-global "$ADMIN" '{"description":"global limit test","monthly_token_limit":500}'
+check 201 "$CODE" "create gpt-global, 500 tokens/month for everyone"
+req PUT /v1/admin/models/gpt-global "$ADMIN" '{"description":"global limit test","monthly_token_limit":500}'
+check 200 "$CODE" "put again updates it"
+req PUT /v1/admin/models/gpt-client "$ADMIN" '{}'
+check 201 "$CODE" "create gpt-client, no global limit"
+req PUT /v1/admin/models/gpt-x "$ADMIN" '{"monthly_token_limit":-1}'
+check 400 "$CODE" "negative limit"
+req PUT /v1/admin/models/gpt-x "$ADMIN" '{"tokens":1}'
+check 400 "$CODE" "unknown field"
+req PUT /v1/admin/models/prov/model-a "$ADMIN" '{}'
+check 201 "$CODE" "model id with a provider prefix"
+req GET /v1/admin/models/prov/model-a "$ADMIN"
+check 200 "$CODE" "get it"
+req DELETE /v1/admin/models/prov/model-a "$ADMIN"
+check 204 "$CODE" "delete it"
+req GET /v1/admin/models/prov/model-a "$ADMIN"
+check 404 "$CODE" "it is gone"
+
+echo "== Admin API: client limits"
+req PUT /v1/admin/clients/chat-app/limits/gpt-client "$ADMIN" '{"bucket":{"tokens":100000},"client":{"tokens":500}}'
+check 200 "$CODE" "chat-app on gpt-client: 500 tokens/month for the whole client"
+req PUT /v1/admin/clients/batch-app/limits/gpt-client "$ADMIN" '{"bucket":{"tokens":100000}}'
+check 200 "$CODE" "batch-app on gpt-client"
+req PUT /v1/admin/clients/batch-app/limits/gpt-global "$ADMIN" '{"bucket":{"tokens":100000}}'
+check 200 "$CODE" "batch-app on gpt-global"
+req PUT /v1/admin/clients/batch-app/limits/gpt-nope "$ADMIN" '{"bucket":{"tokens":1}}'
+check 400 "$CODE" "limits for an unregistered model"
+req PUT /v1/admin/clients/batch-app/limits/gpt-client "$ADMIN" '{"client":{"requests":1}}'
+check 400 "$CODE" "client-level request limit"
+req PUT /v1/admin/clients/batch-app/limits/gpt-client "$ADMIN" '{}'
+check 400 "$CODE" "no limits at all"
+req PUT /v1/admin/clients/nope/limits/gpt-client "$ADMIN" '{"bucket":{"tokens":1}}'
+check 404 "$CODE" "unknown client"
+req GET /v1/admin/clients/chat-app "$ADMIN"
+check 200 "$CODE" "get chat-app"
+has yes '{"model":"gpt-client","bucket":{"tokens":100000},"client":{"tokens":500}}' "chat-app shows its gpt-client limits"
+
+echo "== Global token limit: gpt-global has 500 tokens/month for all clients"
+chat 200 "chat-app (dave) 300 tokens"      gpt-global 300 -H "authorization: Bearer $(token chat-app dave)"
+chat 200 "batch-app 300 tokens"            gpt-global 300 -H "authorization: Bearer $BATCH"
+chat 429 "chat-app (carol) over the limit" gpt-global 1   -H "authorization: Bearer $CAROL"
+chat 429 "...and batch-app"                gpt-global 1   -H "authorization: Bearer $BATCH"
+
+echo "== Client token limit: chat-app has 500 tokens/month on gpt-client, all buckets together"
+chat 200 "erin 300 tokens"                 gpt-client 300 -H "authorization: Bearer $(token chat-app erin)"
+chat 200 "frank 300 tokens"                gpt-client 300 -H "authorization: Bearer $(token chat-app frank)"
+chat 429 "gina, a new bucket, over it"     gpt-client 1   -H "authorization: Bearer $(token chat-app gina)"
+chat 200 "batch-app is not affected"       gpt-client 300 -H "authorization: Bearer $BATCH"
+
+echo "== Models the admin hasn't registered or has disabled"
+chat 403 "unregistered model, even with '*' limits" gpt-unregistered 1 -H "authorization: Bearer $ALICE"
+req PUT /v1/admin/models/gpt-client "$ADMIN" '{"enabled":false}'
+check 200 "$CODE" "disable gpt-client"
+sleep 2.5   # CACHE_TTL in the test stack
+chat 403 "disabled model"                  gpt-client 1 -H "authorization: Bearer $BATCH"
+req DELETE /v1/admin/clients/batch-app/limits/gpt-global "$ADMIN"
+check 204 "$CODE" "take gpt-global away from batch-app"
+req DELETE /v1/admin/clients/batch-app/limits/gpt-global "$ADMIN"
+check 404 "$CODE" "...only once"
+
+echo "== Admin API: API keys for users and clients"
+req POST /v1/admin/clients/chat-app/api-keys "$ADMIN" '{"name":"for hank","subject":"hank","expires_in_days":1}'
+check 201 "$CODE" "admin creates a key for user hank"
+HANK_KEY=$(field key); HANK_KEY_ID=$(field id)
+has yes '"created_by":"root"' "...recorded as created by the admin"
+chat 200 "hank's key"                      gpt-4.1 1 -H "authorization: Bearer $HANK_KEY"
+key_bucket=$(hdr x-backend-saw-bucket)
+chat 200 "hank via OAuth2"                 gpt-4.1 1 -H "authorization: Bearer $(token chat-app hank)"
+check "$key_bucket" "$(hdr x-backend-saw-bucket)" "the key counts against hank's own bucket"
+req GET /v1/api-keys "$(token chat-app hank '&roles=Gateway.User')"
+has yes "$HANK_KEY_ID" "hank lists the key the admin made for him"
+req POST /v1/admin/clients/chat-app/api-keys "$ADMIN" '{"name":"chat-app backend"}'
+check 201 "$CODE" "admin creates a key for the client application"
+CLIENT_KEY=$(field key); CLIENT_KEY_ID=$(field id)
+chat 200 "the client's key"                gpt-4.1 1 -H "authorization: Bearer $CLIENT_KEY"
+check false "$([ "$(hdr x-backend-saw-bucket)" = "$key_bucket" ] && echo true || echo false)" "...counts against another bucket"
+req GET "/v1/admin/clients/chat-app/api-keys?type=client" "$ADMIN"
+has yes "$CLIENT_KEY_ID" "list the client's own keys"
+has no "$HANK_KEY_ID" "...without the users' keys"
+req GET "/v1/admin/clients/chat-app/api-keys?subject=hank" "$ADMIN"
+has yes "$HANK_KEY_ID" "list hank's keys"
+has no "$CLIENT_KEY_ID" "...without the client's"
+req DELETE "/v1/admin/clients/batch-app/api-keys/$CLIENT_KEY_ID" "$ADMIN"
+check 404 "$CODE" "revoke through the wrong client"
+req DELETE "/v1/admin/clients/chat-app/api-keys/$CLIENT_KEY_ID" "$ADMIN"
+check 204 "$CODE" "admin revokes the client's key"
+req POST /v1/admin/clients/nope/api-keys "$ADMIN" '{"name":"x"}'
+check 404 "$CODE" "key for an unknown client"
+sleep 2.5   # CACHE_TTL in the test stack
+chat 401 "revoked client key is rejected"  gpt-4.1 1 -H "authorization: Bearer $CLIENT_KEY"
+
+echo "== Admin API: clients and the self-service switch"
+req PUT /v1/admin/clients/temp-app "$ADMIN" '{"name":"Temporary"}'
+check 201 "$CODE" "create a client application"
+has yes '"self_service":false' "self-service is off by default"
+req PUT /v1/admin/clients/chat-app "$ADMIN" '{"name":"Chat application","self_service":false}'
+check 200 "$CODE" "switch self-service off for chat-app"
+req POST /v1/api-keys "$ALICE" '{"name":"x"}'
+check 403 "$CODE" "alice can no longer create keys"
+req PUT /v1/admin/clients/chat-app "$ADMIN" '{"name":"Chat application","self_service":true}'
+check 200 "$CODE" "switch it back on"
+req DELETE /v1/admin/clients/temp-app "$ADMIN"
+check 204 "$CODE" "delete the client application"
+req GET /v1/admin/clients/temp-app "$ADMIN"
+check 404 "$CODE" "it is gone"
 
 echo "== Access logs (OTLP)"
 sleep 1   # the last request's record is written when its stream completes

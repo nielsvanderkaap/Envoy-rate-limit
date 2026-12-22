@@ -1,7 +1,8 @@
 // Command llm-access serves, for Envoy:
 //   - gRPC: external authorization (OAuth2 + API keys), which also returns the limits
 //     the Envoy rate limit server enforces
-//   - HTTP: the self-service API key endpoints (reached only through Envoy)
+//   - HTTP: the self-service API key endpoints and the admin API (reached only
+//     through Envoy)
 //
 // Settings come from ACCESS_* environment variables (e.g. ACCESS_DATABASE_URL,
 // ACCESS_CACHE_TTL=10s); see .env.example.
@@ -22,6 +23,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc"
 
+	"example.com/llm-access/internal/admin"
 	"example.com/llm-access/internal/apikeys"
 	"example.com/llm-access/internal/authz"
 	"example.com/llm-access/internal/cache"
@@ -57,12 +59,15 @@ func main() {
 
 	// Revoked keys and changed limits take effect within ACCESS_CACHE_TTL.
 	principals := cache.New[string, store.Principal](cfg.Cache.TTL, cfg.Cache.MaxPrincipals)
-	models := cache.New[authz.ModelKey, store.ModelLimits](cfg.Cache.TTL, cfg.Cache.MaxModelLimits)
+	models := cache.New[authz.ModelKey, store.ModelAccess](cfg.Cache.TTL, cfg.Cache.MaxModelLimits)
 
 	gs := grpc.NewServer()
 	authv3.RegisterAuthorizationServer(gs, authz.New(authz.Config{
 		ClientIDClaims:    cfg.Auth.ClientIDClaims,
 		AutoCreateBuckets: cfg.Auth.AutoCreateBuckets,
+		RolesClaim:        cfg.Auth.RolesClaim,
+		AdminRole:         cfg.Auth.AdminRole,
+		UserRole:          cfg.Auth.UserRole,
 	}, st, principals, models))
 
 	lis, err := net.Listen("tcp", cfg.Listen.GRPC)
@@ -71,9 +76,12 @@ func main() {
 	}
 	go func() { log.Fatal(gs.Serve(lis)) }()
 
+	mux := http.NewServeMux()
+	(&apikeys.Handler{Store: st}).Register(mux)
+	(&admin.Handler{Store: st, AutoCreateBuckets: cfg.Auth.AutoCreateBuckets}).Register(mux)
 	hs := &http.Server{
 		Addr:              cfg.Listen.HTTP,
-		Handler:           (&apikeys.Handler{Store: st}).Routes(),
+		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	go func() {
@@ -82,7 +90,7 @@ func main() {
 		}
 	}()
 
-	log.Printf("llm-access: settings from %s; ext_authz on %s, API keys on %s", source, cfg.Listen.GRPC, cfg.Listen.HTTP)
+	log.Printf("llm-access: settings from %s; ext_authz on %s, API keys and admin API on %s", source, cfg.Listen.GRPC, cfg.Listen.HTTP)
 	<-ctx.Done()
 	shutdown, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()

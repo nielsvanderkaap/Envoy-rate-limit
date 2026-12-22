@@ -18,6 +18,9 @@ param appRoleAssignmentRequired bool
 // Scope and app role values must differ: Entra refuses duplicates (DuplicateValue).
 var scopeValue = 'Gateway.Access' // delegated: users
 var roleValue = 'Gateway.Access.All' // application: client credentials
+// Roles llm-access reads from the roles claim (ACCESS_AUTH_ADMIN_ROLE / _USER_ROLE).
+var adminRoleValue = 'Gateway.Admin'
+var userRoleValue = 'Gateway.User'
 
 resource app 'Microsoft.Graph/applications@v1.0' = {
   uniqueName: uniqueName
@@ -49,6 +52,22 @@ resource app 'Microsoft.Graph/applications@v1.0' = {
       isEnabled: true
       displayName: 'Use the LLM gateway'
       description: 'Call LLMs through the gateway as an application (client credentials).'
+    }
+    {
+      id: guid(uniqueName, 'role', adminRoleValue)
+      value: adminRoleValue
+      allowedMemberTypes: ['User', 'Application']
+      isEnabled: true
+      displayName: 'LLM gateway administrator'
+      description: 'Manage models, client applications, their limits and everyone\'s API keys (admin API).'
+    }
+    {
+      id: guid(uniqueName, 'role', userRoleValue)
+      value: userRoleValue
+      allowedMemberTypes: ['User', 'Application']
+      isEnabled: true
+      displayName: 'LLM gateway API key user'
+      description: 'Manage your own API keys, for client applications that allow self-service.'
     }
   ]
 }

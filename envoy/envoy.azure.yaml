@@ -2,10 +2,12 @@
 #   jwt_authn         validates OAuth2 access tokens (skipped for API keys)
 #   ext_authz         llm-access: JWT claims or API key -> bucket; checks the model
 #                     (named by the route); returns the limits for (client app, model)
-#                     as metadata
+#                     and the model's global limit as metadata. Also authorizes the
+#                     API key endpoints (user role) and the admin API (admin role).
 #   sse_to_metadata   reads usage.total_tokens from the last SSE event of the response
-#   ratelimit         stock envoyproxy/ratelimit server: counts per (bucket, model, month) in Redis,
-#                     using the limits from ext_authz as limit overrides
+#   ratelimit         stock envoyproxy/ratelimit server: counts per month in Redis, per
+#                     (bucket, model), (client app, model) and model, using the limits
+#                     from ext_authz as limit overrides
 #
 # Azure variant of envoy.yaml, used by infra/ (Azure Container Apps). Keep the two
 # in sync. infra/main.bicep fills in the __PLACEHOLDERS__. The differences:
@@ -178,9 +180,12 @@ static_resources:
               typed_per_filter_config:
                 envoy.filters.http.ratelimit:
                   "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimitPerRoute
-                  # All limits are per calendar month. Each descriptor is
+                  # All limits are per calendar month, at three levels; all must allow
+                  # a request. The descriptors are
                   #   bucket=<bucket> model=<model or *> limit=<requests_month|tokens_month>
-                  # and carries the monthly limit from ext_authz metadata as a limit
+                  #   client_app=<client app> model=<model or *> limit=client_tokens_month
+                  #   model=<model> limit=global_tokens_month
+                  # and each carries its monthly limit from ext_authz metadata as a limit
                   # override (rl_limit.<slot>, unit MONTH). ext_authz only sets
                   # rl_slot.<slot> for configured limits; without it the descriptor
                   # isn't generated. The rate limit server keys its counter on the
@@ -210,8 +215,32 @@ static_resources:
                     - *tokens_slot
                     limit: *tokens_limit
                     hits_addend: { format: "%DYNAMIC_METADATA(llm.usage:total_tokens)%" }
+
+                  # Client application tokens (all its buckets together): check and charge.
+                  - actions:
+                    - &client_app   { metadata: { descriptor_key: client_app, metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: client_app } ] } } }
+                    - &client_model { metadata: { descriptor_key: model, metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: client_model } ] } } }
+                    - &client_tokens_slot { metadata: { descriptor_key: limit, metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: rl_slot }, { key: client_tokens_month } ] } } }
+                    limit: &client_tokens_limit { dynamic_metadata: { metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: rl_limit }, { key: client_tokens_month } ] } } }
+                    hits_addend: { number: 0 }
+                  - apply_on_stream_done: true
+                    actions: [ *client_app, *client_model, *client_tokens_slot ]
+                    limit: *client_tokens_limit
+                    hits_addend: { format: "%DYNAMIC_METADATA(llm.usage:total_tokens)%" }
+
+                  # Global tokens of the model (all client applications): check and charge.
+                  - actions:
+                    - &global_model { metadata: { descriptor_key: model, metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: requested_model } ] } } }
+                    - &global_tokens_slot { metadata: { descriptor_key: limit, metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: rl_slot }, { key: global_tokens_month } ] } } }
+                    limit: &global_tokens_limit { dynamic_metadata: { metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: rl_limit }, { key: global_tokens_month } ] } } }
+                    hits_addend: { number: 0 }
+                  - apply_on_stream_done: true
+                    actions: [ *global_model, *global_tokens_slot ]
+                    limit: *global_tokens_limit
+                    hits_addend: { format: "%DYNAMIC_METADATA(llm.usage:total_tokens)%" }
               routes:
-              # Self-service API keys: OAuth2 only, no rate limit.
+              # Self-service API keys: OAuth2 with the user role, on client applications
+              # that allow self-service. No rate limit.
               - match: { prefix: "/v1/api-keys" }
                 route: { cluster: llm_access_http, timeout: 5s }
                 typed_per_filter_config:
@@ -221,6 +250,16 @@ static_resources:
                       context_extensions: { route: keys }
                   envoy.filters.http.ratelimit: &no_rate_limit
                     "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimitPerRoute
+
+              # Admin API: OAuth2 with the admin role. No rate limit.
+              - match: { prefix: "/v1/admin/" }
+                route: { cluster: llm_access_http, timeout: 5s }
+                typed_per_filter_config:
+                  envoy.filters.http.ext_authz:
+                    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                    check_settings:
+                      context_extensions: { route: admin }
+                  envoy.filters.http.ratelimit: *no_rate_limit
 
               # LLM API: /v1/<provider>/<model>/..., one route per model (see "Model
               # providers" at the top).
@@ -320,8 +359,10 @@ static_resources:
                     async_fetch: {}
                   payload_in_metadata: jwt_payload          # read by ext_authz
               rules:
-              # Key management needs a valid access token.
+              # Key management and the admin API need a valid access token.
               - match: { prefix: "/v1/api-keys" }
+                requires: { provider_name: idp }
+              - match: { prefix: "/v1/admin/" }
                 requires: { provider_name: idp }
               # "Authorization: Bearer GW_..." is an API key: no JWT check, ext_authz
               # validates it. API keys are only accepted in this header.

@@ -35,7 +35,7 @@ db-init job (manual trigger) ──Entra token──► PostgreSQL: database, ro
 
 ## Identity
 
-**Callers: Microsoft Entra ID.** `main.bicep` creates an app registration for the gateway (or uses yours: `ENTRA_API_APP_ID`) that issues **v2.0** access tokens. It has a delegated scope `Gateway.Access` (users) and an application role `Gateway.Access.All` (client credentials); Entra requires different values. Envoy's `jwt_authn` checks the following, taking the values from [`envoy/envoy.azure.yaml`](../envoy/envoy.azure.yaml):
+**Callers: Microsoft Entra ID.** `main.bicep` creates an app registration for the gateway (or uses yours: `ENTRA_API_APP_ID`) that issues **v2.0** access tokens. It has a delegated scope `Gateway.Access` (users) and an application role `Gateway.Access.All` (client credentials); Entra requires different values. It also has the app roles llm-access checks, for users and applications: `Gateway.Admin` (the admin API) and `Gateway.User` (self-service API keys). Assign them in the enterprise application (**Users and groups**, or an application permission for apps); Entra puts them in the token's `roles` claim. Envoy's `jwt_authn` checks the following, taking the values from [`envoy/envoy.azure.yaml`](../envoy/envoy.azure.yaml):
 
 - **Issuer:** `https://login.microsoftonline.com/<tenant>/v2.0`
 - **Audience:** the app's client ID or its application ID URI
@@ -45,7 +45,7 @@ llm-access then works as it does locally:
 
 - **Client application:** the `azp` claim, which is the caller's Entra **application (client) ID** (`ACCESS_AUTH_CLIENT_ID_CLAIMS=azp,appid`). The `id` in `client_applications` is therefore that GUID.
 - **User:** the `sub` claim. For users, Entra makes `sub` unique per user *and* application. For the client credentials flow, it is the calling app's service principal.
-- **API keys:** work as before, created with an Entra token.
+- **API keys:** a user creates their own with an Entra token that has the `Gateway.User` role, for a client application with `self_service`. An administrator creates them for any user or client application. For a user, the admin API needs the user's `sub` as the gateway sees it, which Entra makes unique per application: take it from the access log (`user.sub`) or from a token the user got for that client.
 
 With `entraAppRoleAssignmentRequired=true`, Entra only issues tokens to users and apps assigned to the gateway's enterprise application. Without it, any app in the tenant can get a token, and `client_applications` decides who gets through.
 
@@ -130,15 +130,30 @@ Run it again for every change: all steps are safe to repeat. The parameters are 
 
 ## After deploying
 
-**1. Register a client application.** Its `id` is the client's Entra application (client) ID:
+**1. Register the models and a client application.** The easiest way is the admin API (see the main README, *Admin API*): assign yourself the `Gateway.Admin` role in the gateway's enterprise application, get a token for `<entraApiScope>` from any client you can sign in with (for example `token=$(az account get-access-token --scope <entraApiScope> --query accessToken -o tsv)`, after adding the Azure CLI, `04b07795-8ddb-461a-bbee-02f9e1bf7b46`, as an authorized client application under **Expose an API** of the gateway's app registration), and call `https://<gateway>/v1/admin/...`. The model ids are `<provider>/<model>`, and a client application's `id` is its Entra application (client) ID:
+
+```sh
+admin() { curl -s -X "$1" "https://<gateway>/v1/admin/$2" -H "Authorization: Bearer $token" -H 'content-type: application/json' ${3:+-d "$3"}; }
+for m in primary/gpt-5.4 primary/gpt-5.4-mini primary/gpt-5.4-nano secondary/gpt-5.4-mini; do
+  admin PUT "models/$m" '{"monthly_token_limit": 50000000}'      # global limit, optional
+done
+admin PUT 'clients/<client app id>' '{"name": "Chat application", "self_service": true}'
+admin PUT 'clients/<client app id>/limits/primary/gpt-5.4' '{"bucket": {"requests": 500, "tokens": 2000000}, "client": {"tokens": 20000000}}'
+admin PUT 'clients/<client app id>/limits/*' '{"bucket": {"tokens": 5000000}}'
+```
+
+Or with SQL:
 
 ```sql
-insert into client_applications (id, name) values ('<client app id>', 'Chat application');
-insert into model_limits (client_app_id, model, kind, amount) values
-  ('<client app id>', 'primary/gpt-5.4',        'requests', 500),
-  ('<client app id>', 'primary/gpt-5.4',        'tokens',   2000000),
-  ('<client app id>', 'primary/gpt-5.4-mini',   'tokens',   5000000),
-  ('<client app id>', 'secondary/gpt-5.4-mini', 'tokens',   5000000);
+insert into models (id) values
+  ('primary/gpt-5.4'), ('primary/gpt-5.4-mini'), ('primary/gpt-5.4-nano'), ('secondary/gpt-5.4-mini');
+insert into client_applications (id, name, self_service) values ('<client app id>', 'Chat application', true);
+insert into model_limits (client_app_id, model, scope, kind, amount) values
+  ('<client app id>', 'primary/gpt-5.4',        'bucket', 'requests', 500),
+  ('<client app id>', 'primary/gpt-5.4',        'bucket', 'tokens',   2000000),
+  ('<client app id>', 'primary/gpt-5.4',        'client', 'tokens',   20000000),
+  ('<client app id>', 'primary/gpt-5.4-mini',   'bucket', 'tokens',   5000000),
+  ('<client app id>', 'secondary/gpt-5.4-mini', 'bucket', 'tokens',   5000000);
 ```
 
 PostgreSQL accepts Entra sign-ins only. To run SQL:

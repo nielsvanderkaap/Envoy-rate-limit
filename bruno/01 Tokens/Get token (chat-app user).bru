@@ -5,7 +5,7 @@ meta {
 }
 
 get {
-  url: {{idpUrl}}/token?client_id={{clientId}}&sub={{user}}
+  url: {{idpUrl}}/token?client_id={{clientId}}&sub={{user}}&roles=Gateway.User
   body: none
   auth: none
 }
@@ -13,6 +13,7 @@ get {
 params:query {
   client_id: {{clientId}}
   sub: {{user}}
+  roles: Gateway.User
 }
 
 script:post-response {
@@ -27,6 +28,7 @@ tests {
 }
 
 docs {
-  Access token for `{{user}}` of `{{clientId}}` (alice of chat-app: the team-a bucket).
-  Stored as `accessToken`.
+  Access token for `{{user}}` of `{{clientId}}` (alice of chat-app: the team-a bucket),
+  with the `Gateway.User` role, so she can manage her own API keys (chat-app allows
+  self-service). Stored as `accessToken`.
 }

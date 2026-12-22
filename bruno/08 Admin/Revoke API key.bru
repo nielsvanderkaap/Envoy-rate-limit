@@ -1,0 +1,21 @@
+meta {
+  name: Revoke API key
+  type: http
+  seq: 9
+}
+
+delete {
+  url: {{gatewayUrl}}/v1/admin/clients/{{clientId}}/api-keys/{{adminKeyId}}
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{adminToken}}
+}
+
+tests {
+  test("status 204", function () {
+    expect(res.status).to.equal(204);
+  });
+}

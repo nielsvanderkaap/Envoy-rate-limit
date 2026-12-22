@@ -1,0 +1,24 @@
+meta {
+  name: Get client
+  type: http
+  seq: 6
+}
+
+get {
+  url: {{gatewayUrl}}/v1/admin/clients/{{clientId}}
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{adminToken}}
+}
+
+tests {
+  test("shows self-service and the bruno-model limits", function () {
+    expect(res.status).to.equal(200);
+    expect(res.body.self_service).to.equal(true);
+    const models = res.body.limits.map(function (l) { return l.model; });
+    expect(models).to.include("bruno-model");
+  });
+}

@@ -39,6 +39,9 @@ func TestEverySettingFromEnvironment(t *testing.T) {
 		"ACCESS_DATABASE_ENTRA_AUTH":      "true",
 		"ACCESS_AUTH_CLIENT_ID_CLAIMS":    " azp , appid ,",
 		"ACCESS_AUTH_AUTO_CREATE_BUCKETS": "false",
+		"ACCESS_AUTH_ROLES_CLAIM":         "groups",
+		"ACCESS_AUTH_ADMIN_ROLE":          "llm-admins",
+		"ACCESS_AUTH_USER_ROLE":           "llm-users",
 		"ACCESS_CACHE_TTL":                "2s",
 		"ACCESS_CACHE_MAX_PRINCIPALS":     "10",
 		"ACCESS_CACHE_MAX_MODEL_LIMITS":   "20",
@@ -48,9 +51,12 @@ func TestEverySettingFromEnvironment(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := Config{
-		Listen:          Listen{GRPC: ":7000", HTTP: ":7001"},
-		Database:        Database{URL: "postgres://db/gw", MaxConns: 25, EntraAuth: true},
-		Auth:            Auth{ClientIDClaims: []string{"azp", "appid"}, AutoCreateBuckets: false},
+		Listen:   Listen{GRPC: ":7000", HTTP: ":7001"},
+		Database: Database{URL: "postgres://db/gw", MaxConns: 25, EntraAuth: true},
+		Auth: Auth{
+			ClientIDClaims: []string{"azp", "appid"}, AutoCreateBuckets: false,
+			RolesClaim: "groups", AdminRole: "llm-admins", UserRole: "llm-users",
+		},
 		Cache:           Cache{TTL: 2 * time.Second, MaxPrincipals: 10, MaxModelLimits: 20},
 		ShutdownTimeout: time.Minute,
 	}
@@ -80,6 +86,7 @@ func TestEnvNames(t *testing.T) {
 		"ACCESS_LISTEN_GRPC", "ACCESS_LISTEN_HTTP",
 		"ACCESS_DATABASE_URL", "ACCESS_DATABASE_MAX_CONNS", "ACCESS_DATABASE_ENTRA_AUTH",
 		"ACCESS_AUTH_CLIENT_ID_CLAIMS", "ACCESS_AUTH_AUTO_CREATE_BUCKETS",
+		"ACCESS_AUTH_ROLES_CLAIM", "ACCESS_AUTH_ADMIN_ROLE", "ACCESS_AUTH_USER_ROLE",
 		"ACCESS_CACHE_TTL", "ACCESS_CACHE_MAX_PRINCIPALS", "ACCESS_CACHE_MAX_MODEL_LIMITS",
 		"ACCESS_SHUTDOWN_TIMEOUT",
 	}
@@ -97,6 +104,7 @@ func TestErrors(t *testing.T) {
 		"zero cache size":  {"ACCESS_CACHE_MAX_PRINCIPALS": "0"},
 		"negative timeout": {"ACCESS_SHUTDOWN_TIMEOUT": "-1s"},
 		"only commas":      {"ACCESS_AUTH_CLIENT_ID_CLAIMS": ",,"},
+		"same roles":       {"ACCESS_AUTH_ADMIN_ROLE": "x", "ACCESS_AUTH_USER_ROLE": "x"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if name != "no database url" {
