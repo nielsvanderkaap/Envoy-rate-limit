@@ -1,8 +1,8 @@
 // Command llm-access serves, for Envoy:
 //   - gRPC: external authorization (OAuth2 + API keys), which also returns the limits
 //     the Envoy rate limit server enforces
-//   - HTTP: the self-service API key endpoints and the admin API (reached only
-//     through Envoy)
+//   - HTTP: the self-service API key endpoints, the admin API and /v1/me (reached
+//     only through Envoy)
 //
 // Settings come from ACCESS_* environment variables (e.g. ACCESS_DATABASE_URL,
 // ACCESS_CACHE_TTL=10s); see .env.example.
@@ -29,6 +29,7 @@ import (
 	"example.com/llm-access/internal/cache"
 	"example.com/llm-access/internal/config"
 	"example.com/llm-access/internal/entra"
+	"example.com/llm-access/internal/me"
 	"example.com/llm-access/internal/store"
 )
 
@@ -79,6 +80,7 @@ func main() {
 	mux := http.NewServeMux()
 	(&apikeys.Handler{Store: st}).Register(mux)
 	(&admin.Handler{Store: st, AutoCreateBuckets: cfg.Auth.AutoCreateBuckets}).Register(mux)
+	(&me.Handler{Store: st}).Register(mux)
 	hs := &http.Server{
 		Addr:              cfg.Listen.HTTP,
 		Handler:           mux,

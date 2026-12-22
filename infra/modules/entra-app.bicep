@@ -15,6 +15,9 @@ param displayName string
 @description('Only callers (users, groups, applications) assigned to the app can get a token for it.')
 param appRoleAssignmentRequired bool
 
+@description('Client IDs of applications that may request the delegated scope without asking users for consent, such as the portal.')
+param preAuthorizedClientAppIds string[] = []
+
 // Scope and app role values must differ: Entra refuses duplicates (DuplicateValue).
 var scopeValue = 'Gateway.Access' // delegated: users
 var roleValue = 'Gateway.Access.All' // application: client credentials
@@ -43,6 +46,12 @@ resource app 'Microsoft.Graph/applications@v1.0' = {
         userConsentDescription: 'Call LLMs through the gateway on your behalf.'
       }
     ]
+    // The scope's id is fixed (a guid of the unique name), so a client can be
+    // pre-authorized in the same deployment that creates the scope.
+    preAuthorizedApplications: map(preAuthorizedClientAppIds, id => {
+      appId: id
+      delegatedPermissionIds: [guid(uniqueName, 'scope', scopeValue)]
+    })
   }
   appRoles: [
     {
@@ -82,3 +91,6 @@ output appId string = app.appId
 
 @description('Application ID URI, for scopes such as <uri>/.default.')
 output identifierUri string = app.identifierUris[0]
+
+@description('Value of the delegated scope, for scopes such as <uri>/Gateway.Access.')
+output scope string = scopeValue

@@ -18,6 +18,8 @@
 #                       identity and granted read/write access to the tables
 #   APP_ROLE_OBJECT_ID  object (principal) ID of llm-access's identity
 #   APP_ROLE_TYPE       service (managed identity) | user | group; default service
+#   PORTAL_CLIENT_ID    optional: the portal's application ID, registered as a client
+#                       application with self-service API keys if it isn't yet
 #   AZURE_CLIENT_ID     only for a user-assigned identity instead (not used by infra/)
 set -eu
 

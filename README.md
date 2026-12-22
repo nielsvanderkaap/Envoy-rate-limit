@@ -1,6 +1,6 @@
 # LLM gateway: authentication and rate limiting with Envoy
 
-Envoy sits in front of the LLM backends. Callers authenticate with an OAuth2 access token or an API key. Each caller maps to a **bucket**. Limits are configured in PostgreSQL at three levels: per **bucket**, per **client application** and per **model** globally. The stock Envoy rate limit server (`envoyproxy/ratelimit`, Redis-backed) does the counting, per calendar month. Requests are limited before they go upstream; tokens are charged from the usage in the last SSE event of each streamed response. Administrators manage models, client applications, limits and API keys through an [admin API](#admin-api); users manage their own API keys where the client application allows it.
+Envoy sits in front of the LLM backends. Callers authenticate with an OAuth2 access token or an API key. Each caller maps to a **bucket**. Limits are configured in PostgreSQL at three levels: per **bucket**, per **client application** and per **model** globally. The stock Envoy rate limit server (`envoyproxy/ratelimit`, Redis-backed) does the counting, per calendar month. Requests are limited before they go upstream; tokens are charged from the usage in the last SSE event of each streamed response. Administrators manage models, client applications, limits and API keys through an [admin API](#admin-api); users manage their own API keys where the client application allows it. A [portal](#portal) (React, in an nginx container) puts both in a browser, with OpenID Connect sign-in.
 
 ```
 client ──► Envoy ─────────────────────────────────────────────► LLM backend (SSE)
@@ -53,7 +53,7 @@ llm-access reads roles from the access token's `roles` claim (a list, or a space
 | `Gateway.Admin` | `ACCESS_AUTH_ADMIN_ROLE` | The [admin API](#admin-api): models, client applications, their limits, and the API keys of every user and client application. The token's client application doesn't have to be registered, so an admin tool needs no limits. |
 | `Gateway.User` | `ACCESS_AUTH_USER_ROLE` | [Self-service API keys](#self-service-api-keys): the caller's own keys, for the client application of the token, if that client application has `self_service = true`. |
 
-Neither role is needed to call models. Both endpoints need an OAuth2 token: an API key can't manage API keys or use the admin API. ext_authz checks the role and passes it to llm-access's HTTP endpoints in `x-gw-roles` (`admin`, `user`), which they check again.
+Neither role is needed to call models. Both endpoints, and `GET /v1/me`, need an OAuth2 token: an API key can't manage API keys or use the admin API. ext_authz checks the role and passes it to llm-access's HTTP endpoints in `x-gw-roles` (`admin`, `user`), which they check again.
 
 ## Self-service API keys
 
@@ -110,6 +110,20 @@ DELETE /v1/admin/clients/{client}/api-keys/{id}                                 
 ```
 
 With `subject`, the key belongs to that user and counts against their bucket; a user without one gets a personal bucket, as on first sign-in (409 with `ACCESS_AUTH_AUTO_CREATE_BUCKETS=false`). The user sees it in their own `GET /v1/api-keys`. Without `subject`, the key belongs to the client application and counts against its bucket named `client`; the access log has no `user.sub` for it. `created_by` is the administrator's `sub`.
+
+## Portal
+
+[`portal/`](portal/) is a single-page app (React) for these endpoints, served by nginx, which also proxies `/v1/me`, `/v1/api-keys` and `/v1/admin/` to Envoy on the same origin. Users sign in with OpenID Connect (authorization code flow with PKCE). Users with `Gateway.User` manage their own API keys; administrators with `Gateway.Admin` manage models, client applications, limits and everyone's keys. Locally it runs on <http://localhost:3000> and signs in at the fake IdP. See [`portal/README.md`](portal/README.md) for the settings, the browser security measures and deployment.
+
+The portal is a client application like any other: a key a user creates there belongs to their bucket in the **portal's** client application (its client ID), so register the portal with `self_service` and give it limits. Entra ID makes `sub` unique per user and application, so the portal can't create a key for the same user in another client application's bucket.
+
+**Who am I.** `GET /v1/me` takes any valid access token (no role needed, and the client application needn't be registered) and returns what the portal needs to choose what to show:
+
+```json
+{"subject": "alice", "client_app": "gateway-portal", "roles": ["user"], "self_service": true}
+```
+
+`roles` are `admin` and/or `user`. `self_service` says the token's client application is registered and allows self-service keys.
 
 ## Rate limiting
 
@@ -249,10 +263,10 @@ For a service principal or workload identity instead of a managed identity, chan
 ## Deploy to Azure
 
 [`infra/`](infra/) is a Bicep project built from Azure Verified Modules. It deploys:
-- **Container Apps:** Envoy and llm-access, plus a manually triggered **db-init** job that prepares the database.
+- **Container Apps:** Envoy, llm-access and the management portal, plus a manually triggered **db-init** job that prepares the database.
 - **Data stores:** Azure Managed Redis and Azure Database for PostgreSQL, on public endpoints (Redis with an access key over TLS, PostgreSQL with Entra sign-ins only).
 - **LLM backend: model providers.** Two Microsoft Foundry instances, `primary` (`gpt-5.4`, `gpt-5.4-mini`, `gpt-5.4-nano`) and `secondary` (`gpt-5.4-mini`). Clients call `/v1/<provider>/<model>/...`, for example `/v1/secondary/gpt-5.4-mini/chat/completions`. `envoy/envoy.azure.yaml` has a static route per model, grouped by provider. Each model has its own Foundry resource and API key, and its own limits (`secondary/gpt-5.4-mini`).
-- **Identity:** Microsoft Entra ID as the identity provider. Workloads use system-assigned managed identities, and PostgreSQL accepts Entra sign-ins only.
+- **Identity:** Microsoft Entra ID as the identity provider, with an app registration for the gateway and one for the portal. Workloads use system-assigned managed identities, and PostgreSQL accepts Entra sign-ins only.
 
 `infra/deploy.sh <resource-group>` builds the images and deploys. See [`infra/README.md`](infra/README.md).
 
@@ -266,10 +280,12 @@ For a service principal or workload identity instead of a managed identity, chan
 - `infra/`: Bicep deployment to Azure and `deploy.sh`.
 - `db-init/`: the init job's image: creates the database and roles, applies the migrations.
 - `bruno/`: Bruno collection with test requests.
-- `llm-access/migrations/`: configuration tables. `002_admin.sql` adds models, client-level limits, the self-service switch and client API keys.
+- `portal/`: the portal: React app, nginx configuration and Dockerfile (see its README).
+- `llm-access/migrations/`: configuration tables (`001_schema.sql`): client applications, buckets, API keys, models and model limits.
 - `llm-access/internal/authz`: ext_authz (JWT claims or API key → bucket, model check, limit metadata). The model is `model` from the request body, or the one a route names in its ext_authz `context_extensions` (the Azure provider routes).
 - `llm-access/internal/apikeys`: self-service API key endpoints.
 - `llm-access/internal/admin`: admin API.
+- `llm-access/internal/me`: `GET /v1/me`.
 - `llm-access/internal/store`: all SQL.
 - `llm-access/internal/config`: reads the `ACCESS_*` environment variables.
 - `llm-access/internal/entra`: Microsoft Entra token as the PostgreSQL password.
@@ -284,7 +300,7 @@ bash llm-access/testing/e2e.sh
 docker compose -p llmgw down -v
 ```
 
-`e2e.sh` runs 101 checks: authentication failures, model access, OAuth2 and API key calls, the `GW_` prefix, API keys refused outside the Authorization header, credential stripping, a monthly token budget shared by two users and an API key, a monthly request limit, the reset at the start of next month, the `'*'` fallback, forged `x-gw-*` headers, key list/revoke, the user role and the self-service switch, the admin API (access, models, clients, limits, user and client keys), a global token limit shared by two client applications, a client-level token limit shared by three users, unregistered and disabled models, and one OTLP log record per request with none dropped. All passed on 2026-12-22 with `envoyproxy/envoy:dev` (1.41.0-dev), `envoyproxy/ratelimit:master` and `otel/opentelemetry-collector-contrib:0.167.0`. Run it on a fresh stack (`down -v`): the counters last the whole month.
+`e2e.sh` runs 130 checks: authentication failures, model access, OAuth2 and API key calls, the `GW_` prefix, API keys refused outside the Authorization header, credential stripping, a monthly token budget shared by two users and an API key, a monthly request limit, the reset at the start of next month, the `'*'` fallback, forged `x-gw-*` headers, key list/revoke, the user role and the self-service switch, the admin API (access, models, clients, limits, user and client keys), a global token limit shared by two client applications, a client-level token limit shared by three users, unregistered and disabled models, `/v1/me`, the portal container (security headers, `/config.json`, the API proxy and the paths it refuses), the fake IdP's authorization code flow with PKCE and refresh token rotation, and one OTLP log record per request with none dropped. All passed on 2026-12-22 with `envoyproxy/envoy:dev` (1.41.0-dev), `envoyproxy/ratelimit:master` and `otel/opentelemetry-collector-contrib:0.167.0`. Run it on a fresh stack (`down -v`): the counters last the whole month.
 
 ### Bruno collection
 
@@ -305,11 +321,11 @@ It can be run repeatedly on the same stack: chat calls use gpt-4.1 (chat-app's l
 - **A client that disconnects mid-stream is not charged tokens.**
 - **Only `text/event-stream` responses are charged tokens.** Non-streaming responses are not.
 - **The rate limit server needs a recent build.** Per-descriptor `hits_addend` (which the check and the charge rely on) was added in December 2024. Pin a commit tag of `envoyproxy/ratelimit` instead of `master` (build argument `RATELIMIT_IMAGE` in `envoy/Dockerfile`).
-- **llm-access's HTTP port must only be reachable from Envoy.** The API key endpoints and the admin API trust the `x-gw-*` headers that ext_authz sets, including the roles.
+- **llm-access's HTTP port must only be reachable from Envoy.** The API key endpoints, the admin API and `/v1/me` trust the `x-gw-*` headers that ext_authz sets, including the roles.
 - **Client-level and global limits overshoot more.** They are checked and charged like a bucket's token budget, but many buckets (or client applications) stream at the same time, so more requests can pass the check before the counter is charged.
 - **Limits are uint32:** at most 4294967295 tokens a month, also for a global limit.
 - **Admin changes take up to `ACCESS_CACHE_TTL` to reach ext_authz**, except the self-service switch, which is read on every API key request.
-- **Only registered models can be called** (migration 002). It registers every model that already had limits. A model that was only reachable through `'*'` limits is refused (403) until it is registered.
+- **Only registered models can be called.** `'*'` limits don't make a model available: a model that isn't in `models` is refused (403), even with limits.
 - **The request body is buffered** for `json_to_metadata`, to read the model. Responses still stream.
 - **Budgets reset in full on the 1st.** A bucket can use its whole budget on the last day of a month and again on the 1st. There is no carry-over of unused budget.
 - **Envoy marks `sse_to_metadata` and the JSON content parser as work-in-progress.**

@@ -128,6 +128,16 @@ static_resources:
                     check_settings:
                       context_extensions: { route: admin }
 
+              # Who the caller is (subject, client application, roles), for the portal.
+              # Any valid access token. No rate limit.
+              - match: { path: "/v1/me" }
+                route: { cluster: llm_access_http, timeout: 5s }
+                typed_per_filter_config:
+                  envoy.filters.http.ext_authz:
+                    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
+                    check_settings:
+                      context_extensions: { route: me }
+
               # LLM API.
               - match: { prefix: "/v1/" }
                 route:
@@ -215,10 +225,12 @@ static_resources:
                     async_fetch: {}
                   payload_in_metadata: jwt_payload          # read by ext_authz
               rules:
-              # Key management and the admin API need a valid access token.
+              # Key management, the admin API and /v1/me need a valid access token.
               - match: { prefix: "/v1/api-keys" }
                 requires: { provider_name: idp }
               - match: { prefix: "/v1/admin/" }
+                requires: { provider_name: idp }
+              - match: { path: "/v1/me" }
                 requires: { provider_name: idp }
               # "Authorization: Bearer GW_..." is an API key: no JWT check, ext_authz
               # validates it. API keys are only accepted in this header.

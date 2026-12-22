@@ -8,7 +8,6 @@ services:
       POSTGRES_DB: access
     volumes:
       - ./llm-access/migrations/001_schema.sql:/docker-entrypoint-initdb.d/001_schema.sql:ro
-      - ./llm-access/migrations/002_admin.sql:/docker-entrypoint-initdb.d/002_admin.sql:ro
       - ./llm-access/testing/seed.sql:/docker-entrypoint-initdb.d/900_seed.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "access"]
@@ -33,6 +32,9 @@ services:
     image: llm-access:dev
     pull_policy: never
     entrypoint: ["/usr/local/bin/fake-idp"]
+    environment:                       # the portal's sign-in (OpenID Connect)
+      FAKE_IDP_PUBLIC_URL: http://localhost:9000
+      FAKE_IDP_REDIRECT_URIS: http://localhost:3000/callback,http://localhost:3000/signed-out,http://localhost:5173/callback,http://localhost:5173/signed-out
     ports: ["9000:9000"]
     depends_on: [llm-access]           # makes sure the image is built first
 
@@ -66,3 +68,21 @@ services:
       - "10000:10000"
       - "9901:9901"
     depends_on: [llm-access, redis, fake-idp, fake-llm, otel-collector]
+
+  # The portal (http://localhost:3000): React app in nginx, which proxies the management
+  # API to Envoy. Signs in at the fake IdP as client gateway-portal. See portal/README.md.
+  portal:
+    image: llm-portal:dev
+    build: ./portal
+    pull_policy: build
+    environment:
+      PORTAL_OIDC_AUTHORITY: http://localhost:9000           # as the browser reaches it
+      PORTAL_OIDC_CLIENT_ID: gateway-portal
+      PORTAL_OIDC_SCOPE: openid profile offline_access Gateway.Access
+      PORTAL_API_UPSTREAM: http://envoy:10000
+    ports: ["3000:8080"]
+    read_only: true                    # writable: only the rendered config and nginx's temp files
+    tmpfs: ["/tmp:uid=101,gid=101", "/etc/nginx/conf.d:uid=101,gid=101"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on: [envoy]

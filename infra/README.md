@@ -11,7 +11,10 @@ client ──HTTPS──► Container Apps ingress ──► Envoy app ──/v1
                                               ├─ TCP ──► llm-access app ──Entra token──► PostgreSQL
                                               └─ TLS ──► Azure Managed Redis
 
-db-init job (manual trigger) ──Entra token──► PostgreSQL: database, roles, migrations, grants
+browser ──HTTPS──► portal app (nginx + React) ──/v1/me, /v1/api-keys, /v1/admin/──► Envoy app
+   └──── sign-in (authorization code + PKCE) ──► Microsoft Entra ID
+
+db-init job (manual trigger) ──Entra token──► PostgreSQL: database, roles, migrations, grants, portal client application
 ```
 
 ## What is deployed
@@ -29,9 +32,11 @@ db-init job (manual trigger) ──Entra token──► PostgreSQL: database, ro
 | Container Apps environment | `avm/res/app/managed-environment` | Workload profiles (Consumption), no virtual network. |
 | Container app `envoy` | `avm/res/app/container-app` | Public HTTPS ingress → port 10000. Envoy + rate limit server; collector sidecar with `otlpAccessLogs`. |
 | Container app `llm-access` | `avm/res/app/container-app` | Internal TCP ingress: 9001 (ext_authz), 8080 (API keys). |
+| Container app `portal` | `avm/res/app/container-app` | Public HTTPS ingress → port 8080. The [management portal](../portal/) (nginx); proxies the management API to Envoy. Only with `deployPortal` (default on). |
 | Container Apps job `db-init` | `avm/res/app/job` | Manual trigger; runs the init scripts. |
 | Role assignments | `avm/ptn/authorization/resource-role-assignment` | For the apps' system-assigned identities: `AcrPull`, `Key Vault Secrets User`, and `Monitoring Metrics Publisher` on the data collection rule. |
 | Entra app registration | none: Microsoft Graph Bicep extension | AVM has no Microsoft Graph modules. [`modules/entra-app.bicep`](modules/entra-app.bicep). Skipped when you pass an existing one. |
+| Entra app registration for the portal | none: Microsoft Graph Bicep extension | Single-page application. [`modules/entra-portal-app.bicep`](modules/entra-portal-app.bicep). Only with `deployPortal`; skipped when you pass an existing one (`ENTRA_PORTAL_APP_ID`). |
 
 ## Identity
 
@@ -49,12 +54,15 @@ llm-access then works as it does locally:
 
 With `entraAppRoleAssignmentRequired=true`, Entra only issues tokens to users and apps assigned to the gateway's enterprise application. Without it, any app in the tenant can get a token, and `client_applications` decides who gets through.
 
+**The portal** has its own app registration, a single-page application (no secret) with the redirect URIs `https://<portal>/callback` and `https://<portal>/signed-out`. It signs users in with the authorization code flow and PKCE and requests `openid profile offline_access <application ID URI>/Gateway.Access` (output `entraApiUserScope`). The gateway's app registration lists the portal under `preAuthorizedApplications` for `Gateway.Access`, so users aren't asked to consent to that scope. The roles stay on the **gateway's** enterprise application: `Gateway.Admin` and `Gateway.User` assigned there end up in the portal's access token. With an existing gateway app (`ENTRA_API_APP_ID`), Bicep can't change it: pre-authorize the portal's application ID under **Expose an API** yourself, or grant admin consent.
+
 **Workloads: system-assigned managed identities only, no passwords.** A system-assigned identity has the name of its app, and so does its PostgreSQL role.
 
 | Identity of | Permissions |
 |---|---|
 | `ca-…-envoy` | `AcrPull`; `Key Vault Secrets User` (Redis key, the models' API keys); `Monitoring Metrics Publisher` on the DCR when access logs go to Azure Monitor (used by the collector). |
 | `ca-…-llm-access` | `AcrPull`. A PostgreSQL role with the app's name, created by db-init, with read/write on the tables. llm-access signs in with an Entra token (`ACCESS_DATABASE_ENTRA_AUTH=true`). |
+| `ca-…-portal` | `AcrPull` only. No secrets, Key Vault or database: it calls the gateway with the signed-in user's token. |
 | `caj-…-db-init` | `AcrPull`. **Entra administrator** of the PostgreSQL server. |
 
 A system-assigned identity only exists once its app does, but the app needs `AcrPull` (and Envoy needs Key Vault access) to start. So an app's first deployment is a **bootstrap**:
@@ -113,7 +121,7 @@ Prerequisites:
 - **Bicep:** 0.38 or later (`az bicep upgrade`).
 - **Docker:** builds the images.
 - **Azure permissions:** Owner, or Contributor + User Access Administrator, on the resource group, because the deployment creates role assignments.
-- **Entra permissions:** to create app registrations (for example Application Developer). Not needed if you pass `ENTRA_API_APP_ID`.
+- **Entra permissions:** to create app registrations (for example Application Developer). Not needed if you pass `ENTRA_API_APP_ID` and either `ENTRA_PORTAL_APP_ID` or `DEPLOY_PORTAL=false`.
 
 ```sh
 export LLMGW_ENV=dev                                  # in resource names
@@ -122,11 +130,16 @@ infra/deploy.sh rg-llmgw-dev westeurope
 
 [`deploy.sh`](deploy.sh) runs four steps:
 1. **Infrastructure:** deploys everything except the apps and the job (`DEPLOY_APPS=false`).
-2. **Images:** builds `llm-envoy`, `llm-access` and `db-init` and pushes them to the registry with tag `IMAGE_TAG` (default: the git commit). Imports the OpenTelemetry Collector image, unless `OTLP_ACCESS_LOGS=false`.
+2. **Images:** builds `llm-envoy`, `llm-access`, `db-init` and, unless `DEPLOY_PORTAL=false`, `llm-portal`, and pushes them to the registry with tag `IMAGE_TAG` (default: the git commit). Imports the OpenTelemetry Collector image, unless `OTLP_ACCESS_LOGS=false`.
 3. **Apps and job:** deploys again with the container apps, the db-init job and their role assignments. On the first run, the apps are bootstrapped first (see *Identity*). After that, the script waits two minutes for the role assignments to take effect.
 4. **Init job:** starts db-init and waits for it.
 
-Run it again for every change: all steps are safe to repeat. The parameters are in [`main.bicepparam`](main.bicepparam). Values that differ per environment, and secrets, are read from environment variables there.
+Run it again for every change: all steps are safe to repeat. The parameters are in [`main.bicepparam`](main.bicepparam). Values that differ per environment, and secrets, are read from environment variables there. For the portal:
+
+| Variable | Default | |
+|---|---|---|
+| `DEPLOY_PORTAL` | `true` | `false` leaves out the portal: its app registration, container app, image and client application. |
+| `ENTRA_PORTAL_APP_ID` | empty | Application (client) ID of an existing single-page app registration for the portal, instead of creating one. Give it the redirect URIs from *Identity*. |
 
 ## After deploying
 
@@ -177,6 +190,13 @@ curl https://<gateway>/v1/primary/gpt-5.4/chat/completions -H "Authorization: Be
 
 For a user, the client app requests the delegated scope `<application ID URI>/Gateway.Access`.
 
+**3. The portal.** `deploy.sh` prints its URL (output `portalUrl`) and its application ID (`entraPortalAppId`). Before it is useful:
+- **Roles:** assign `Gateway.Admin` (administrators) and `Gateway.User` (users who manage their own API keys) to users or groups in the **gateway's** enterprise application, not the portal's. A user without either role sees *No access*.
+- **Limits:** db-init registers the portal's application ID as a client application *Gateway portal* with self-service, but gives it **no limits**. Keys that users create in the portal count against their bucket in that client application, so until it has limits those keys are refused. An administrator sets them in the portal itself (**Client applications → Gateway portal → Limits**) or with the admin API (`clients/<entraPortalAppId>/limits/...`). db-init doesn't change the client application once it exists, so a rename or turning off self-service stays.
+- **Consent:** users consent to `openid`, `profile` and `offline_access` the first time they sign in, unless an administrator grants consent for the tenant (**API permissions → Grant admin consent** on the portal's app registration). Tenants that don't allow user consent need that grant.
+
+The portal's settings are described in [`portal/README.md`](../portal/README.md).
+
 ## The db-init job
 
 [`db-init/`](../db-init/) is an image (`postgres:17-alpine` + `curl` + `jq`) that gets an Entra token for the job's system-assigned identity and runs [`db-init/init.d/*.sh`](../db-init/init.d/) in name order:
@@ -187,6 +207,7 @@ For a user, the client app requests the delegated scope `<application ID URI>/Ga
 | `20-app-role.sh` | Creates the Entra role for llm-access's identity (`pgaadauth_create_principal_with_oid`). |
 | `30-migrations.sh` | Applies `llm-access/migrations/*.sql` in order, each once and in its own transaction, recorded in `db_init_migrations`. |
 | `40-grants.sh` | Read/write on the tables for llm-access and the Entra administrators, also for later tables. |
+| `50-portal-client.sh` | Registers the portal's application ID (`PORTAL_CLIENT_ID`) as a client application with self-service, if it doesn't exist yet. Skipped without the portal. |
 
 The job has a manual trigger. `deploy.sh` starts it after every deployment, and every script is safe to run again. To run it by hand:
 
@@ -235,8 +256,9 @@ Not yet deployed to Azure. Checked locally:
   - **Access logs:** showed the path the client called and the model `secondary/gpt-4o-mini`.
 - **Collector:** `otelcol-contrib validate` on `azure.yaml`.
 - **Access log switch:** `envoy --mode validate` on both renderings (stdout on, OTLP off and the reverse). The stdout rendering wrote one JSON line per request in a local run, with numbers as numbers and empty values left out.
-- **db-init:** run twice against PostgreSQL 17, with a stub for Azure's `pgaadauth_create_principal_with_oid`.
-- **llm-access:** `go test` (including the model set by the route), and `e2e.sh` (39 checks) on the local stack.
+- **db-init:** run twice against PostgreSQL 17, with a stub for Azure's `pgaadauth_create_principal_with_oid`. `50-portal-client.sh`: inserts the portal once, keeps an administrator's changes on a rerun, and skips without `PORTAL_CLIENT_ID`.
+- **Portal:** the image, started with the settings Bicep gives it, serves the Entra configuration and a CSP that allows only `login.microsoftonline.com`. Sign-in, the API proxy and the browser security were tested in the local stack against the fake IdP (see `portal/README.md`), not against Entra. Whether Entra accepts the pre-authorization in the same deployment that creates the `Gateway.Access` scope is untested.
+- **llm-access:** `go test` (including the model set by the route), and `e2e.sh` (130 checks) on the local stack.
 - **Not checked:** model availability and quota in your region. Foundry's model catalogue changes often.
 
 ## Known limits

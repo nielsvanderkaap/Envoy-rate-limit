@@ -4,7 +4,8 @@
 // this service maps the caller to a bucket, checks the model is registered and
 // enabled for its client application, and hands Envoy the limits to enforce.
 // Counting is done by the rate limit server. It also authorizes the self-service
-// API key endpoints (user role) and the admin API (admin role).
+// API key endpoints (user role), the admin API (admin role) and /v1/me (any valid
+// access token).
 package authz
 
 import (
@@ -67,6 +68,7 @@ const (
 const (
 	RouteKeys  = "keys"
 	RouteAdmin = "admin"
+	RouteMe    = "me"
 )
 
 // APIKeyPrefix starts every API key. Envoy's jwt_authn rules match it too, to skip
@@ -134,6 +136,8 @@ func (s *Server) Check(ctx context.Context, req *authv3.CheckRequest) (*authv3.C
 		a, err = s.checkAdmin(md)
 	case RouteKeys:
 		a, err = s.checkKeys(ctx, md)
+	case RouteMe:
+		a, err = s.checkMe(md)
 	default:
 		a, err = s.checkLLM(ctx, ext, md, attrs.GetRequest().GetHttp().GetHeaders())
 	}
@@ -201,6 +205,24 @@ func (s *Server) checkAdmin(md map[string]*structpb.Struct) (allowed, error) {
 	}
 	if !slices.Contains(id.roles, RoleAdmin) {
 		return allowed{}, deny(403, "permission_error", "the admin API requires the %s role", s.cfg.AdminRole)
+	}
+	return allowed{
+		p:      store.Principal{ClientAppID: id.clientID, Subject: id.sub},
+		method: MethodOAuth2,
+		roles:  id.roles,
+	}, nil
+}
+
+// checkMe: /v1/me tells a signed-in user who they are to the gateway (subject, client
+// application, roles), so a portal can show what they may manage. Any valid access
+// token with a sub: no role needed, and the client application needn't be registered.
+func (s *Server) checkMe(md map[string]*structpb.Struct) (allowed, error) {
+	id, ok := s.jwtIdentity(md)
+	if !ok {
+		return allowed{}, deny(401, "authentication_error", "/v1/me requires an OAuth2 access token")
+	}
+	if id.sub == "" {
+		return allowed{}, deny(401, "authentication_error", "the access token has no sub claim")
 	}
 	return allowed{
 		p:      store.Principal{ClientAppID: id.clientID, Subject: id.sub},

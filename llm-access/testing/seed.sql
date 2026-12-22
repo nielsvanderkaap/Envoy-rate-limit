@@ -6,6 +6,11 @@ insert into client_applications (id, name, self_service) values
     ('chat-app',  'Chat application', true),
     ('batch-app', 'Batch summariser', false);
 
+-- The portal (portal/): its users manage their own API keys there, which count
+-- against their bucket in gateway-portal.
+insert into client_applications (id, name, self_service) values
+    ('gateway-portal', 'Gateway portal', true);
+
 -- Models that can be called. Migration 002 registered the ones in model_limits
 -- (none yet, on a fresh database).
 insert into models (id, description) values
@@ -30,4 +35,6 @@ insert into model_limits (client_app_id, model, kind, amount) values
     ('chat-app',  '*',           'requests', 10000),
     ('chat-app',  '*',           'tokens',   1000000),
     -- batch-app may only use gpt-4o-mini, with a token budget only
-    ('batch-app', 'gpt-4o-mini', 'tokens',   5000000);
+    ('batch-app', 'gpt-4o-mini', 'tokens',   5000000),
+    -- API keys made in the portal: every registered model, one shared budget
+    ('gateway-portal', '*',      'tokens',   100000);

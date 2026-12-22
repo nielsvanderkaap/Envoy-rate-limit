@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Deploys the LLM gateway to Azure in four steps:
 #   1. infrastructure (main.bicep with DEPLOY_APPS=false)
-#   2. images: builds llm-envoy, llm-access and db-init with Docker and pushes them
+#   2. images: builds llm-envoy, llm-access, db-init and llm-portal (not with
+#      DEPLOY_PORTAL=false) with Docker and pushes them
 #      to the registry; imports the OpenTelemetry Collector image (not with
 #      OTLP_ACCESS_LOGS=false: then Envoy logs to stdout and no collector runs)
 #   3. everything, including the container apps and the db-init job (DEPLOY_APPS=true).
@@ -15,7 +16,8 @@
 #
 # Needs: Azure CLI (signed in, with the containerapp extension), Bicep 0.38 or later
 # (az bicep upgrade), Docker. Parameters come from infra/main.bicepparam, which
-# reads environment variables: LLMGW_ENV, ENTRA_API_APP_ID, OTLP_ACCESS_LOGS.
+# reads environment variables: LLMGW_ENV, ENTRA_API_APP_ID, OTLP_ACCESS_LOGS,
+# DEPLOY_PORTAL, ENTRA_PORTAL_APP_ID.
 # The model providers are set in main.bicepparam (llmProviders). IMAGE_TAG defaults to the git commit.
 set -euo pipefail
 
@@ -51,6 +53,7 @@ DEPLOY_APPS=false deploy
 registry=$(output registryName)
 server=$(output registryLoginServer)
 otel_image=$(output otelCollectorImage)   # empty with OTLP_ACCESS_LOGS=false
+portal_app=$(output portalAppName)        # empty with DEPLOY_PORTAL=false
 
 echo "== 2/4 images ($server, tag $IMAGE_TAG)"
 az acr login -n "$registry"
@@ -61,6 +64,7 @@ build() { # <image> <dockerfile> <context>
 build llm-envoy envoy/Dockerfile envoy
 build llm-access llm-access/Dockerfile llm-access
 build db-init db-init/Dockerfile .
+[ -z "$portal_app" ] || build llm-portal portal/Dockerfile portal
 if [ -n "$otel_image" ]; then
   az acr import -n "$registry" --source "docker.io/$otel_image" --image "$otel_image" --force -o none
 fi
@@ -71,6 +75,9 @@ bootstrap=""
 az containerapp show -g "$rg" -n "$(output llmAccessAppName)" -o none 2>/dev/null || bootstrap="$bootstrap,llm-access"
 az containerapp show -g "$rg" -n "$(output envoyAppName)" -o none 2>/dev/null || bootstrap="$bootstrap,envoy"
 az containerapp job show -g "$rg" -n "$job" -o none 2>/dev/null || bootstrap="$bootstrap,db-init"
+if [ -n "$portal_app" ]; then
+  az containerapp show -g "$rg" -n "$portal_app" -o none 2>/dev/null || bootstrap="$bootstrap,portal"
+fi
 if [ -n "$bootstrap" ]; then
   echo "   first deployment of ${bootstrap#,}: placeholder image, then role assignments"
   DEPLOY_APPS=true BOOTSTRAP=${bootstrap#,} deploy
@@ -99,3 +106,7 @@ echo "Gateway:        $(output gatewayUrl)"
 echo "Entra app ID:   $(output entraApiAppId)"
 echo "Token scope:    $(output entraApiScope)"
 echo "Token endpoint: $(output entraTokenEndpoint)"
+if [ -n "$portal_app" ]; then
+  echo "Portal:         $(output portalUrl)"
+  echo "Portal app ID:  $(output entraPortalAppId) (registered as a client application with self-service; give it limits)"
+fi

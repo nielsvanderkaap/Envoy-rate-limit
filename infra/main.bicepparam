@@ -37,6 +37,11 @@ param llmProviders = [
 param entraApiAppId = readEnvironmentVariable('ENTRA_API_APP_ID', '')
 param entraAppRoleAssignmentRequired = false
 
+// The portal (portal/). DEPLOY_PORTAL=false leaves it out. Leave entraPortalAppId
+// empty to create its app registration.
+param deployPortal = bool(readEnvironmentVariable('DEPLOY_PORTAL', 'true'))
+param entraPortalAppId = readEnvironmentVariable('ENTRA_PORTAL_APP_ID', '')
+
 // Operators who manage the configuration tables, for example:
 // [{ objectId: '<group object ID>', principalName: 'llm-gateway-operators', principalType: 'Group' }]
 param postgresEntraAdmins = []

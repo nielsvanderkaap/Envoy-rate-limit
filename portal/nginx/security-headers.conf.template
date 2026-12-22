@@ -1,0 +1,31 @@
+# Security headers on every response, including errors and proxied API responses.
+# Rendered from a template: connect-src names the identity provider's origin.
+
+# Content Security Policy. Only the portal's own files run and load: no inline
+# script or style, no eval, no frames in either direction, no plugins, and no
+# <base> or form target that could redirect. fetch() may reach the portal itself
+# (the API proxy) and the identity provider (discovery and the token endpoint).
+# Trusted Types make DOM XSS sinks such as innerHTML refuse strings.
+add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self' ${PORTAL_CSP_CONNECT_SRC}; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-src 'none'; frame-ancestors 'none'; object-src 'none'; worker-src 'none'; require-trusted-types-for 'script'; trusted-types 'none'" always;
+
+# HTTPS only, for two years (ignored by browsers on plain HTTP, such as localhost).
+add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;
+
+# Don't guess content types; never frame the portal (older browsers than CSP's
+# frame-ancestors); send no Referer, so the authorization code in /callback?code=...
+# never leaks to another site.
+add_header X-Content-Type-Options "nosniff" always;
+add_header X-Frame-Options "DENY" always;
+add_header Referrer-Policy "no-referrer" always;
+
+# Isolate the portal's browsing context and process: no window.opener links to or
+# from other sites, and nothing cross-origin is embedded or embeds the portal's files.
+add_header Cross-Origin-Opener-Policy "same-origin" always;
+add_header Cross-Origin-Embedder-Policy "require-corp" always;
+add_header Cross-Origin-Resource-Policy "same-origin" always;
+add_header Origin-Agent-Cluster "?1" always;
+add_header X-Permitted-Cross-Domain-Policies "none" always;
+
+# Browser features the portal doesn't use. Clipboard writing stays allowed for the
+# "copy key" button.
+add_header Permissions-Policy "accelerometer=(), autoplay=(), bluetooth=(), camera=(), clipboard-read=(), display-capture=(), encrypted-media=(), fullscreen=(), geolocation=(), gyroscope=(), hid=(), idle-detection=(), magnetometer=(), microphone=(), midi=(), payment=(), picture-in-picture=(), publickey-credentials-get=(), screen-wake-lock=(), serial=(), usb=(), xr-spatial-tracking=()" always;

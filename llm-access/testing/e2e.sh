@@ -236,6 +236,71 @@ check 204 "$CODE" "delete the client application"
 req GET /v1/admin/clients/temp-app "$ADMIN"
 check 404 "$CODE" "it is gone"
 
+echo "== /v1/me: who the caller is, for the portal"
+req GET /v1/me ""
+check 401 "$CODE" "/v1/me without a token"
+req GET /v1/me "GW_doesnotexist"
+check 401 "$CODE" "/v1/me with an API key"
+req GET /v1/me "$CAROL"
+check 200 "$CODE" "/v1/me without roles"
+has yes '"roles":[]' "...no roles"
+req GET /v1/me "$ALICE"
+has yes '"subject":"alice","client_app":"chat-app","roles":["user"],"self_service":true' "alice: user role, chat-app allows self-service"
+req GET /v1/me "$ADMIN"
+has yes '"roles":["admin"],"self_service":false' "admin: admin role, unregistered client"
+req GET /v1/me "$(token batch-app svc-1 '&roles=Gateway.User')"
+has yes '"self_service":false' "batch-app doesn't allow self-service"
+
+echo "== Portal (nginx): security headers, configuration and the API proxy"
+PORTAL=http://localhost:3000
+phdr() { curl -s -o /dev/null -D - "$PORTAL$1" | tr -d '\r' | grep -i "^$2:" | head -1 | cut -d' ' -f2-; }
+csp=$(phdr / content-security-policy)
+case "$csp" in *"script-src 'self';"*"frame-ancestors 'none'"*"require-trusted-types-for 'script'"*) check yes yes "strict CSP on the app";; *) check yes no "strict CSP on the app: $csp";; esac
+check "nosniff" "$(phdr / x-content-type-options)" "X-Content-Type-Options"
+check "no-referrer" "$(phdr /keys referrer-policy)" "Referrer-Policy on an app route"
+check "same-origin" "$(phdr / cross-origin-opener-policy)" "Cross-Origin-Opener-Policy"
+check "no-store" "$(phdr /v1/me cache-control)" "no-store on the API (also on a 401)"
+check "nosniff" "$(phdr /v1/me x-content-type-options)" "security headers on proxied API responses"
+check 200 "$(curl -s -o /dev/null -w '%{http_code}' $PORTAL/admin/clients/chat-app)" "an app route serves index.html"
+check 404 "$(curl -s -o /dev/null -w '%{http_code}' $PORTAL/assets/missing.js)" "a missing asset is a 404"
+check 403 "$(curl -s -o /dev/null -w '%{http_code}' -X POST $PORTAL/)" "only GET on the app"
+BODY=$(curl -s $PORTAL/config.json)
+has yes '"client_id":"gateway-portal"' "/config.json"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' $PORTAL/v1/me -H "authorization: Bearer $ALICE")
+check 200 "$CODE" "/v1/me through the portal"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST $PORTAL/v1/chat/completions -H "authorization: Bearer $ALICE" -d '{"model":"gpt-4.1"}')
+check 404 "$CODE" "the LLM API isn't proxied by the portal"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -H 'cookie: session=x' $PORTAL/v1/api-keys -H "authorization: Bearer $ALICE")
+check 200 "$CODE" "self-service keys through the portal"
+
+echo "== Portal sign-in at the fake IdP: authorization code + PKCE"
+V=$(head -c 32 /dev/urandom | openssl base64 -A | tr '+/' '-_' | tr -d '=')
+C=$(printf '%s' "$V" | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '=')
+AUTHZ="response_type=code&client_id=gateway-portal&redirect_uri=$PORTAL/callback&scope=openid%20offline_access&state=s1&code_challenge=$C&code_challenge_method=S256"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' "$IDP/authorize?${AUTHZ/$PORTAL\/callback/https://evil.example/cb}")
+check 400 "$CODE" "an unregistered redirect_uri is refused"
+LOC=$(curl -s -o /dev/null -w '%{redirect_url}' -X POST "$IDP/authorize" -d "$AUTHZ&sub=pat&role=Gateway.User&signin=1")
+case "$LOC" in "$PORTAL/callback?code="*"&state=s1"|"$PORTAL/callback?state=s1&code="*) check yes yes "sign-in redirects with a code";; *) check yes no "sign-in redirects with a code: $LOC";; esac
+AUTH_CODE=$(printf '%s' "$LOC" | sed -E 's/.*[?&]code=([^&]+).*/\1/')
+tok() { curl -s -X POST "$IDP/token" -d "grant_type=authorization_code&client_id=gateway-portal&redirect_uri=$PORTAL/callback&code=$AUTH_CODE&code_verifier=$1"; }
+BODY=$(tok wrong-verifier)
+has yes invalid_grant "a wrong code_verifier is refused"
+LOC=$(curl -s -o /dev/null -w '%{redirect_url}' -X POST "$IDP/authorize" -d "$AUTHZ&sub=pat&role=Gateway.User&signin=1")
+AUTH_CODE=$(printf '%s' "$LOC" | sed -E 's/.*[?&]code=([^&]+).*/\1/')
+BODY=$(tok "$V")
+has yes '"id_token"' "the code and verifier give an ID token"
+has yes '"refresh_token"' "...and a refresh token (offline_access)"
+PAT=$(field access_token)
+REFRESH=$(field refresh_token)
+BODY=$(tok "$V")
+has yes invalid_grant "a code works once"
+BODY=$(curl -s $PORTAL/v1/me -H "authorization: Bearer $PAT")
+has yes '"subject":"pat","client_app":"gateway-portal","roles":["user"],"self_service":true' "the portal's token is accepted by the gateway"
+BODY=$(curl -s -X POST "$IDP/token" -d "grant_type=refresh_token&client_id=gateway-portal&refresh_token=$REFRESH")
+has yes '"access_token"' "the refresh token gives a new access token"
+BODY=$(curl -s -X POST "$IDP/token" -d "grant_type=refresh_token&client_id=gateway-portal&refresh_token=$REFRESH")
+has yes invalid_grant "a refresh token works once (rotation)"
+
 echo "== Access logs (OTLP)"
 sleep 1   # the last request's record is written when its stream completes
 stats=$(curl -s localhost:9901/stats)

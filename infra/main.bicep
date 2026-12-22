@@ -9,9 +9,9 @@
 // Stages, run by deploy.sh:
 //   deployApps=false  registry, Key Vault, Redis, PostgreSQL, Log Analytics (with
 //                     the data collection endpoint and rule for the access logs),
-//                     Container Apps environment, Entra app
-//   deployApps=true   the same, plus the Envoy and llm-access container apps, the
-//                     db-init job and their role assignments; needs the images in
+//                     Container Apps environment, Entra apps (gateway, portal)
+//   deployApps=true   the same, plus the Envoy, llm-access and portal container
+//                     apps, the db-init job and their role assignments; needs the images in
 //                     the registry (imageTag). New apps first go through a
 //                     bootstrap deployment (see "Applications" below).
 targetScope = 'resourceGroup'
@@ -39,10 +39,13 @@ param tags object = {}
 @description('Deploy the container apps and the db-init job. Needs the images in the registry.')
 param deployApps bool = false
 
-@description('Tag of the llm-envoy, llm-access and db-init images in the registry.')
+@description('Tag of the llm-envoy, llm-access, llm-portal and db-init images in the registry.')
 param imageTag string = 'latest'
 
-@description('Comma-separated apps to deploy with a public placeholder image, so their system-assigned identities exist and get their roles before the real image is pulled: any of envoy, llm-access, db-init. deploy.sh sets it for apps that don\'t exist yet.')
+@description('Deploy the portal (portal/): its app registration and container app. Users manage their own API keys there; administrators manage models, client applications and limits.')
+param deployPortal bool = true
+
+@description('Comma-separated apps to deploy with a public placeholder image, so their system-assigned identities exist and get their roles before the real image is pulled: any of envoy, llm-access, portal, db-init. deploy.sh sets it for apps that don\'t exist yet.')
 param bootstrap string = ''
 
 @description('OpenTelemetry Collector image (repository:tag) in the registry; deploy.sh imports it. Only used with otlpAccessLogs.')
@@ -61,6 +64,12 @@ param entraAppDisplayName string = 'LLM gateway (${environmentName})'
 
 @description('Only callers assigned to the gateway app registration can get a token for it.')
 param entraAppRoleAssignmentRequired bool = false
+
+@description('Client ID of an existing app registration for the portal (a single-page application with the redirect URIs <portal URL>/callback and /signed-out). Empty: create one.')
+param entraPortalAppId string = ''
+
+@description('Display name of the portal\'s app registration that is created when entraPortalAppId is empty.')
+param entraPortalAppDisplayName string = 'LLM gateway portal (${environmentName})'
 
 @description('Extra Microsoft Entra administrators of PostgreSQL, for example a group of operators: [{ objectId, principalName, principalType: Group|User|ServicePrincipal }]. They can manage the configuration tables.')
 param postgresEntraAdmins array = []
@@ -148,6 +157,10 @@ param envoyMaxReplicas int = 5
 param llmAccessMinReplicas int = 1
 param llmAccessMaxReplicas int = 5
 
+@description('Portal replicas. 0: scales to zero when nobody uses it (the first request then waits a few seconds).')
+param portalMinReplicas int = 0
+param portalMaxReplicas int = 2
+
 @description('Key Vault purge protection. A purge-protected vault blocks its name for 90 days after deletion; without it, a deleted vault can be purged (az keyvault purge). Can\'t be turned off on a vault that has it.')
 param keyVaultPurgeProtection bool = false
 
@@ -176,8 +189,10 @@ var names = {
   environment: 'cae-${base}'
   envoyApp: 'ca-${base}-envoy'
   llmAccessApp: 'ca-${base}-llm-access'
+  portalApp: 'ca-${base}-portal'
   dbInitJob: 'caj-${base}-db-init'
   entraApp: '${base}-${suffix}'
+  entraPortalApp: '${base}-portal-${suffix}'
 }
 
 var databaseName = 'access'
@@ -274,8 +289,23 @@ var otlpLogsEndpoint = useAzureMonitor
   : ''
 
 // ---------------------------------------------------------------------------
-// Microsoft Entra ID: the gateway's app registration
+// Microsoft Entra ID: the gateway's and the portal's app registrations
 // ---------------------------------------------------------------------------
+
+// The portal's URL is known before its app exists: Container Apps names an app's
+// host <app name>.<environment default domain>. Its redirect URIs need it.
+var portalUrl = 'https://${names.portalApp}.${containerAppsEnvironment.outputs.defaultDomain}'
+
+module entraPortalApp 'modules/entra-portal-app.bicep' = if (deployPortal && empty(entraPortalAppId)) {
+  name: 'entraPortalApp'
+  params: {
+    uniqueName: names.entraPortalApp
+    displayName: entraPortalAppDisplayName
+    portalUrl: portalUrl
+  }
+}
+
+var portalAppId = !deployPortal ? '' : empty(entraPortalAppId) ? entraPortalApp!.outputs.appId : entraPortalAppId
 
 module entraApp 'modules/entra-app.bicep' = if (empty(entraApiAppId)) {
   name: 'entraApp'
@@ -283,11 +313,17 @@ module entraApp 'modules/entra-app.bicep' = if (empty(entraApiAppId)) {
     uniqueName: names.entraApp
     displayName: entraAppDisplayName
     appRoleAssignmentRequired: entraAppRoleAssignmentRequired
+    // The portal gets tokens for the gateway without a consent prompt.
+    preAuthorizedClientAppIds: deployPortal ? [portalAppId] : []
   }
 }
 
 var apiAppId = empty(entraApiAppId) ? entraApp!.outputs.appId : entraApiAppId
 var apiIdentifierUri = empty(entraApiAppId) ? entraApp!.outputs.identifierUri : entraApiIdentifierUri
+// Scopes of the gateway's API: <application ID URI, or the app ID>/<scope>. An
+// existing app registration (entraApiAppId) must have the delegated scope Gateway.Access.
+var apiScopePrefix = empty(apiIdentifierUri) ? apiAppId : apiIdentifierUri
+var apiUserScope = '${apiScopePrefix}/${empty(entraApiAppId) ? entraApp!.outputs.scope : 'Gateway.Access'}'
 
 // ---------------------------------------------------------------------------
 // Container registry and Key Vault
@@ -489,6 +525,7 @@ var bootstrapApps = split(bootstrap, ',')
 var bootstrapEnvoy = contains(bootstrapApps, 'envoy')
 var bootstrapLlmAccess = contains(bootstrapApps, 'llm-access')
 var bootstrapDbInit = contains(bootstrapApps, 'db-init')
+var bootstrapPortal = contains(bootstrapApps, 'portal')
 var placeholderImage = 'mcr.microsoft.com/k8se/quickstart:latest' // listens on port 80
 var placeholderJobImage = 'mcr.microsoft.com/k8se/quickstart-jobs:latest'
 
@@ -679,6 +716,50 @@ module envoyApp 'br/public:avm/res/app/container-app:0.23.1' = if (deployApps) {
   }
 }
 
+// The portal (portal/): the React app in nginx, which also proxies the management
+// API (/v1/me, /v1/api-keys, /v1/admin/) to Envoy's public HTTPS endpoint, with
+// certificate verification. Public HTTPS ingress. It holds no secrets: users sign in
+// with Entra ID as a public client, and the system-assigned identity only pulls the
+// image. Settings: portal/nginx/16-portal-config.envsh.
+module portalApp 'br/public:avm/res/app/container-app:0.23.1' = if (deployApps && deployPortal) {
+  name: 'portalApp'
+  params: {
+    name: names.portalApp
+    location: location
+    tags: tags
+    environmentResourceId: containerAppsEnvironment.outputs.resourceId
+    workloadProfileName: 'Consumption'
+    managedIdentities: { systemAssigned: true }
+    registries: bootstrapPortal ? [] : [{ server: registryServer, identity: 'system' }]
+    ingressExternal: true
+    ingressTransport: 'http'
+    ingressTargetPort: bootstrapPortal ? 80 : 8080
+    ingressAllowInsecure: false
+    scaleSettings: { minReplicas: portalMinReplicas, maxReplicas: portalMaxReplicas }
+    containers: [
+      bootstrapPortal
+        ? { name: 'portal', image: placeholderImage, resources: { cpu: json('0.25'), memory: '0.5Gi' } }
+        : {
+            name: 'portal'
+            image: '${registryServer}/llm-portal:${imageTag}'
+            resources: { cpu: json('0.25'), memory: '0.5Gi' }
+            env: [
+              { name: 'PORTAL_OIDC_AUTHORITY', value: '${loginEndpoint}${tenant().tenantId}/v2.0' }
+              { name: 'PORTAL_OIDC_CLIENT_ID', value: portalAppId }
+              // offline_access: refresh tokens. The gateway's scope makes the access
+              // token's audience the gateway.
+              { name: 'PORTAL_OIDC_SCOPE', value: 'openid profile offline_access ${apiUserScope}' }
+              { name: 'PORTAL_API_UPSTREAM', value: 'https://${envoyApp!.outputs.fqdn}' }
+            ]
+            probes: [
+              { type: 'Liveness', httpGet: { path: '/healthz', port: 8080 }, periodSeconds: 30 }
+              { type: 'Readiness', httpGet: { path: '/healthz', port: 8080 }, periodSeconds: 10 }
+            ]
+          }
+    ]
+  }
+}
+
 // db-init: a manually started job that runs the init scripts (db-init/init.d):
 // creates the database and llm-access's Entra role, applies the migrations and
 // grants. deploy.sh starts it after every deployment; it is safe to run again.
@@ -701,7 +782,7 @@ module dbInitJob 'br/public:avm/res/app/job:0.7.2' = if (deployApps) {
         name: 'db-init'
         image: bootstrapDbInit ? placeholderJobImage : '${registryServer}/db-init:${imageTag}'
         resources: { cpu: '0.25', memory: '0.5Gi' }
-        env: [
+        env: concat([
           { name: 'PGHOST', value: postgresFqdn }
           { name: 'PGPORT', value: '5432' }
           { name: 'PGUSER', value: names.dbInitJob } // its Entra administrator role
@@ -711,7 +792,10 @@ module dbInitJob 'br/public:avm/res/app/job:0.7.2' = if (deployApps) {
           { name: 'APP_ROLE', value: names.llmAccessApp }
           { name: 'APP_ROLE_OBJECT_ID', value: llmAccessApp!.outputs.systemAssignedMIPrincipalId! }
           { name: 'APP_ROLE_TYPE', value: 'service' }
-        ]
+        ], deployPortal ? [
+          // Registers the portal as a client application with self-service API keys.
+          { name: 'PORTAL_CLIENT_ID', value: portalAppId }
+        ] : [])
       }
     ]
   }
@@ -771,6 +855,17 @@ module dbInitAcrPull 'br/public:avm/ptn/authorization/resource-role-assignment:0
   }
 }
 
+module portalAcrPull 'br/public:avm/ptn/authorization/resource-role-assignment:0.1.2' = if (deployApps && deployPortal) {
+  name: 'portalAcrPull'
+  params: {
+    resourceId: registry.outputs.resourceId
+    principalId: portalApp!.outputs.systemAssignedMIPrincipalId!
+    principalType: 'ServicePrincipal'
+    roleName: 'AcrPull'
+    roleDefinitionId: roleIds.acrPull
+  }
+}
+
 // The collector sends the access logs to the data collection rule.
 module otlpPublisher 'br/public:avm/ptn/authorization/resource-role-assignment:0.1.2' = if (deployApps && useAzureMonitor) {
   name: 'otlpPublisher'
@@ -794,7 +889,19 @@ output gatewayUrl string = deployApps ? 'https://${envoyApp!.outputs.fqdn}' : ''
 output entraApiAppId string = apiAppId
 
 @description('Scope for the client credentials flow.')
-output entraApiScope string = '${empty(apiIdentifierUri) ? apiAppId : apiIdentifierUri}/.default'
+output entraApiScope string = '${apiScopePrefix}/.default'
+
+@description('Delegated scope for users: client apps request it to call the gateway on a user\'s behalf.')
+output entraApiUserScope string = apiUserScope
+
+@description('URL of the portal; empty without deployPortal.')
+output portalUrl string = deployPortal ? portalUrl : ''
+
+@description('Client ID of the portal\'s app registration: its client application in the gateway; empty without deployPortal.')
+output entraPortalAppId string = portalAppId
+
+@description('Name of the portal\'s container app; empty without deployPortal.')
+output portalAppName string = deployPortal ? names.portalApp : ''
 
 @description('Token endpoint of the tenant.')
 output entraTokenEndpoint string = '${loginEndpoint}${tenant().tenantId}/oauth2/v2.0/token'

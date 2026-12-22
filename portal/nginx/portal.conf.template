@@ -1,0 +1,80 @@
+# The portal: the single-page app, its runtime configuration (/config.json) and a
+# same-origin proxy to the gateway's management API, so the browser needs no CORS.
+#
+# Rendered when the container starts by the nginx image's entrypoint: envsubst fills
+# in PORTAL_* (checked and derived by 16-portal-config.envsh) and
+# NGINX_LOCAL_RESOLVERS only; nginx's own $variables are left alone.
+#
+# add_header in a location replaces every add_header of the server, so each location
+# includes the security headers itself.
+
+server_tokens off;
+
+server {
+    listen 8080 default_server;
+    server_name _;
+    root /usr/share/nginx/html;
+    charset utf-8;
+
+    # The API's bodies are at most 4 KiB. Entra access tokens can be several KiB.
+    client_max_body_size 8k;
+    client_body_buffer_size 8k;
+    large_client_header_buffers 4 32k;
+
+    # proxy_pass with a variable resolves the name per request (with this resolver),
+    # so a gateway whose address changes is followed without a restart.
+    resolver ${NGINX_LOCAL_RESOLVERS} valid=30s ipv6=off;
+    set $api_upstream "${PORTAL_API_UPSTREAM}";
+
+    # Runtime configuration for the app. No secrets: the portal is a public client.
+    location = /config.json {
+        limit_except GET { deny all; }
+        include /etc/nginx/conf.d/portal/security-headers.conf;
+        add_header Cache-Control "no-store" always;
+        default_type application/json;
+        return 200 '{"authority":"${PORTAL_OIDC_AUTHORITY}","client_id":"${PORTAL_OIDC_CLIENT_ID}","scope":"${PORTAL_OIDC_SCOPE}"}';
+    }
+
+    # For container probes.
+    location = /healthz {
+        access_log off;
+        include /etc/nginx/conf.d/portal/security-headers.conf;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+
+    # The gateway's management API, nothing else: the LLM API isn't reachable here.
+    location = /v1/me {
+        include /etc/nginx/portal/api-proxy.conf;
+    }
+    location ^~ /v1/api-keys {
+        include /etc/nginx/portal/api-proxy.conf;
+    }
+    location ^~ /v1/admin/ {
+        include /etc/nginx/portal/api-proxy.conf;
+    }
+    location /v1/ {
+        include /etc/nginx/conf.d/portal/security-headers.conf;
+        add_header Cache-Control "no-store" always;
+        default_type application/json;
+        return 404 '{"error":{"message":"not found"}}';
+    }
+
+    # Build output with content hashes in the names: cached for a year. A missing file
+    # is a 404, never index.html served as a script.
+    location /assets/ {
+        limit_except GET { deny all; }
+        include /etc/nginx/conf.d/portal/security-headers.conf;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        try_files $uri =404;
+    }
+
+    # Every other path is a route of the app: index.html, revalidated on every load so
+    # a new version is picked up at once.
+    location / {
+        limit_except GET { deny all; }
+        include /etc/nginx/conf.d/portal/security-headers.conf;
+        add_header Cache-Control "no-cache" always;
+        try_files $uri /index.html;
+    }
+}

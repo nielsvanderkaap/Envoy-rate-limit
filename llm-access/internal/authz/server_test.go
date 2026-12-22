@@ -133,6 +133,47 @@ func TestAdminRoute(t *testing.T) {
 	}
 }
 
+func TestMeRoute(t *testing.T) {
+	s := testServer() // no store: /v1/me doesn't resolve a bucket
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		claims map[string]any
+		want   int
+	}{
+		"no token":        {nil, 401},
+		"no sub":          {map[string]any{"client_id": "c", "roles": []any{"Gateway.User"}}, 401},
+		"no roles":        {map[string]any{"sub": "u", "client_id": "c"}, 200},
+		"no client":       {map[string]any{"sub": "u", "roles": []any{"Gateway.Admin"}}, 200},
+		"user and admin":  {map[string]any{"sub": "u", "client_id": "c", "roles": []any{"Gateway.User", "Gateway.Admin"}}, 200},
+		"unknown role ok": {map[string]any{"sub": "u", "client_id": "c", "roles": []any{"Other"}}, 200},
+	} {
+		t.Run(name, func(t *testing.T) {
+			res, err := s.Check(ctx, checkRequest(t, RouteMe, tc.claims))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := status(t, res); got != tc.want {
+				t.Fatalf("status = %d, want %d", got, tc.want)
+			}
+		})
+	}
+
+	// Headers: subject, client application and roles; no bucket; credentials removed.
+	res, _ := s.Check(ctx, checkRequest(t, RouteMe, map[string]any{
+		"sub": "alice", "client_id": "portal", "roles": []any{"Gateway.User"},
+	}))
+	set, removed := headers(res)
+	want := map[string]string{HeaderSubject: "alice", HeaderClientApp: "portal", HeaderMethod: MethodOAuth2, HeaderRoles: "user"}
+	if !reflect.DeepEqual(set, want) {
+		t.Fatalf("headers = %v, want %v", set, want)
+	}
+	for _, h := range []string{"authorization", "x-api-key", HeaderBucket} {
+		if !contains(removed, h) {
+			t.Errorf("%s should be removed: %v", h, removed)
+		}
+	}
+}
+
 func TestKeysRouteNeedsUserRole(t *testing.T) {
 	s := testServer() // no store: these are refused before it is used
 	ctx := context.Background()
