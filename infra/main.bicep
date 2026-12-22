@@ -499,6 +499,9 @@ var postgresFqdn = '${names.postgres}.postgres.database.azure.com'
 
 // llm-access: ext_authz (gRPC 9001) and the API key endpoints (HTTP 8080). Only
 // reachable inside the environment, over TCP ingress, so Envoy talks to it directly.
+// Other apps reach an internal TCP app by its app name and exposed port
+// (ca-...-llm-access:9001), not by its .internal. FQDN: that name goes to the
+// environment's HTTP ingress, where a TCP connection on 9001 never completes.
 module llmAccessApp 'br/public:avm/res/app/container-app:0.23.1' = if (deployApps) {
   name: 'llmAccessApp'
   params: {
@@ -551,7 +554,7 @@ var envoyPlaceholders = {
   JWT_AUDIENCES: jwtAudiences
   JWKS_URI: '${loginEndpoint}${tenant().tenantId}/discovery/v2.0/keys'
   JWKS_HOST: loginHost
-  LLM_ACCESS_HOST: deployApps ? llmAccessApp!.outputs.fqdn : ''
+  LLM_ACCESS_HOST: names.llmAccessApp // the app name, not the FQDN: see llmAccessApp
   // Which access logger writes (sampling in percent): the JSON line on stdout for
   // Log Analytics, or OTLP to the collector, which only runs with useAzureMonitor.
   STDOUT_ACCESS_LOG_PERCENT: useAzureMonitor ? '0' : '100'
@@ -576,7 +579,9 @@ var otelExporterConfig = useAzureMonitor ? loadTextContent('../otel-collector/az
 // (otel-collector/azure.yaml), sends to Azure Monitor.
 module envoyApp 'br/public:avm/res/app/container-app:0.23.1' = if (deployApps) {
   name: 'envoyApp'
-  dependsOn: [foundry, redisKeySecret] // the Redis and models' keys must be in Key Vault
+  // The Redis and models' keys must be in Key Vault, and llm-access should exist
+  // (Envoy names it by its app name, so Bicep doesn't infer the dependency).
+  dependsOn: [foundry, redisKeySecret, llmAccessApp]
   params: {
     name: names.envoyApp
     location: location

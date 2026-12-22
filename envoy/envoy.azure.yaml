@@ -11,7 +11,8 @@
 # in sync. infra/main.bicep fills in the __PLACEHOLDERS__. The differences:
 #   - jwt_authn trusts Microsoft Entra ID (v2.0 access tokens of the gateway's app
 #     registration) instead of fake-idp.
-#   - llm-access is reached on its internal Container Apps FQDN (TCP ingress).
+#   - llm-access is reached by its container app name (internal TCP ingress: the
+#     .internal. FQDN only carries HTTP).
 #   - access logs: a JSON line on stdout for Log Analytics, or (with Azure Monitor
 #     OTLP ingestion) OTLP to the collector sidecar in the same replica (127.0.0.1).
 #     See access_log below.
