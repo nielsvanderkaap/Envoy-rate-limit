@@ -130,7 +130,7 @@ Envoy and the rate limit server run in one container, built by [`envoy/Dockerfil
 
 ## Access logs (OpenTelemetry)
 
-Envoy writes one OTLP log record per request, including requests that are refused (401, 403, 429). It sends the records over OTLP/gRPC to an OpenTelemetry Collector (cluster `otel_collector`, `otel-collector:4317`). The record is written when the request completes, so a streamed response's token usage is included. Envoy also keeps writing its access log line to stdout. On Azure without Azure Monitor OTLP ingestion, Envoy writes the same attributes as a JSON line to stdout instead, and no collector runs (see `infra/README.md`, *Access logs*).
+Envoy writes one OTLP log record per request, including requests that are refused (401, 403, 429). It sends the records over OTLP/HTTP to an OpenTelemetry Collector (`http_service`, cluster `otel_collector`, `otel-collector:4318/v1/logs`). The record is written when the request completes, so a streamed response's token usage is included. Envoy also keeps writing its access log line to stdout. On Azure without Azure Monitor OTLP ingestion, Envoy writes the same attributes as a JSON line to stdout instead, and no collector runs (see `infra/README.md`, *Access logs*).
 
 | Attribute | Value | Source |
 |---|---|---|
@@ -151,15 +151,15 @@ The resource has `service.name=llm-gateway` and `log_name=llm_gateway_requests`.
 
 **Collector configuration** ([`otel-collector/`](otel-collector/)):
 - `access-log.yaml`: shared by both setups, loaded as an extra `--config`. A `transform` processor drops the `-` Envoy writes for missing values, turns the numbers into integers and sets the observed time.
-- `local.yaml`: local testing. Receives OTLP/gRPC and prints every record (`debug` exporter). `docker compose -p llmgw logs -f otel-collector` shows them.
+- `local.yaml`: local testing. Receives OTLP/HTTP and prints every record (`debug` exporter). `docker compose -p llmgw logs -f otel-collector` shows them.
 - `azure.yaml`: production. Sends the records to Azure Monitor's native OTLP ingestion, which stores them in a Log Analytics workspace. Run it as `otelcol-contrib --config=access-log.yaml --config=azure.yaml`, with otelcol-contrib 0.148.0 or later.
 
-**Azure setup for production:**
+**Azure setup for production:** [`infra/main.bicep`](infra/main.bicep) does all of this (see `infra/README.md`, *Access logs*). By hand:
 1. Create an Application Insights resource with **OTLP support** turned on. This creates the data collection endpoint (DCE), the data collection rule (DCR) and the Log Analytics workspace. Alternatively, create the DCE and DCR yourself; see Microsoft's [OTLP ingestion](https://learn.microsoft.com/en-us/azure/azure-monitor/fundamentals/opentelemetry-protocol-ingestion) page.
 2. Give the collector's managed identity the **Monitoring Metrics Publisher** role on the DCR.
 3. Set `AZURE_MONITOR_LOGS_ENDPOINT` on the collector to the logs endpoint from **Overview > OTLP Connection Info**:
    `https://<dce-domain>/datacollectionRules/<dcr-immutable-id>/streams/Microsoft-OTLP-Logs/otlp/v1/logs`.
-4. Point Envoy's `otel_collector` cluster at the collector (address and port 4317 in `envoy.yaml`).
+4. Point Envoy's `otel_collector` cluster at the collector (address and port 4318 in `envoy.yaml`, and the `http_uri` of the OpenTelemetry access logger).
 
 For a service principal or workload identity instead of a managed identity, change the `azure_auth` extension in `azure.yaml` (see its README in opentelemetry-collector-contrib).
 

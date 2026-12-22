@@ -58,10 +58,10 @@ static_resources:
           # One access log record per request, written when the request completes,
           # so a streamed response's token usage is included. Exactly one of the two
           # loggers below writes: infra/main.bicep sets their sampling to 100 or 0.
-          #   - no Azure Monitor OTLP endpoint (otlpLogsEndpoint empty): the JSON
-          #     line on stdout, which Container Apps sends to Log Analytics
-          #     (ContainerAppConsoleLogs_CL). No collector runs.
-          #   - otlpLogsEndpoint set: the OTLP record, through the collector sidecar.
+          #   - otlpAccessLogs (the default): the OTLP record, through the collector
+          #     sidecar and a data collection rule to Log Analytics.
+          #   - otlpAccessLogs=false: the JSON line on stdout, which Container Apps
+          #     sends to Log Analytics (ContainerAppConsoleLogs_CL). No collector runs.
           # Values that are not available (for example no API key on an OAuth2
           # call, or no identity on a request refused before ext_authz) are left out.
           access_log:
@@ -100,8 +100,8 @@ static_resources:
                   http.response.status_code: "%RESPONSE_CODE%"
                   envoy.response_flags: "%RESPONSE_FLAGS%"
                   request.id: "%REQ(X-REQUEST-ID)%"
-          # The OTLP record, sent to the OpenTelemetry Collector (cluster
-          # otel_collector). Its timestamp is the request start time. Switched off,
+          # The OTLP record, sent over OTLP/HTTP to the OpenTelemetry Collector
+          # (cluster otel_collector). Its timestamp is the request start time. Switched off,
           # it never connects to the collector.
           - name: envoy.access_loggers.open_telemetry
             filter:
@@ -111,9 +111,10 @@ static_resources:
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.access_loggers.open_telemetry.v3.OpenTelemetryAccessLogConfig
               log_name: llm_gateway_requests
-              grpc_service:
-                envoy_grpc: { cluster_name: otel_collector }
-                timeout: 2s
+              # OTLP/HTTP (protobuf). The host in the URI is only the Host header:
+              # Envoy connects to the cluster.
+              http_service:
+                http_uri: { uri: "http://127.0.0.1:4318/v1/logs", cluster: otel_collector, timeout: 2s }
               formatters: *cel_formatters
               resource_attributes:
                 values:
@@ -487,20 +488,16 @@ static_resources:
       - lb_endpoints:
         - endpoint: { address: { socket_address: { address: "__LLM_ACCESS_HOST__", port_value: 8080 } } }
 
-  # OpenTelemetry Collector, OTLP/gRPC: a sidecar container in the same replica.
+  # OpenTelemetry Collector, OTLP/HTTP: a sidecar container in the same replica.
   # Only deployed with Azure Monitor OTLP ingestion; otherwise unused.
   - name: otel_collector
     type: STATIC
     connect_timeout: 2s
-    typed_extension_protocol_options:
-      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
-        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
-        explicit_http_config: { http2_protocol_options: {} }
     load_assignment:
       cluster_name: otel_collector
       endpoints:
       - lb_endpoints:
-        - endpoint: { address: { socket_address: { address: 127.0.0.1, port_value: 4317 } } }
+        - endpoint: { address: { socket_address: { address: 127.0.0.1, port_value: 4318 } } }
 
   # Microsoft Entra ID, for the signing keys (JWKS).
   - name: idp

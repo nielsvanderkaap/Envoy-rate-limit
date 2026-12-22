@@ -1,15 +1,14 @@
 # Production: forwards Envoy's access logs to Azure Monitor (Log Analytics) with
-# Azure Monitor's native OTLP ingestion. Envoy sends OTLP/gRPC to this collector;
-# the collector sends OTLP/HTTP to the data collection rule (DCR).
+# Azure Monitor's native OTLP ingestion. Envoy sends OTLP/HTTP to this collector
+# (port 4318); the collector sends OTLP/HTTP to the data collection rule (DCR).
 #
-# Azure setup (see README, "Access logs"):
-#   - An Application Insights resource with OTLP support on (creates the DCE, DCR and
-#     Log Analytics workspace), or a DCE + DCR you create yourself.
-#   - The collector's identity has "Monitoring Metrics Publisher" on the DCR.
+# Azure setup (see README, "Access logs"): infra/main.bicep creates the DCE and the
+# DCR, gives the collector's identity (Envoy's) "Monitoring Metrics Publisher" on
+# the DCR and sets the URL below. Elsewhere: an Application Insights resource with
+# OTLP support on creates the DCE and DCR (URL under Overview > OTLP Connection Info).
 #
 # Environment:
 #   AZURE_MONITOR_LOGS_ENDPOINT  https://<logs-dce-domain>/datacollectionRules/<dcr-immutable-id>/streams/Microsoft-OTLP-Logs/otlp/v1/logs
-#                                (Application Insights > Overview > OTLP Connection Info)
 #
 # Run with access-log.yaml as a second config file:
 #   otelcol-contrib --config=/etc/otelcol/access-log.yaml --config=/etc/otelcol/azure.yaml
@@ -17,8 +16,8 @@
 receivers:
   otlp:
     protocols:
-      grpc:
-        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 127.0.0.1:4318 # only Envoy, in the same replica
 
 processors:
   memory_limiter:

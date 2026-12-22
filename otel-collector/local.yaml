@@ -1,12 +1,12 @@
-# Local testing: receives Envoy's access logs over OTLP/gRPC and prints every
+# Local testing: receives Envoy's access logs over OTLP/HTTP and prints every
 # record with all attributes to the collector's stdout:
 #   docker compose -p llmgw logs -f otel-collector
 # Run with access-log.yaml as a second --config (see docker-compose.yaml).
 receivers:
   otlp:
     protocols:
-      grpc:
-        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
 
 exporters:
   debug:

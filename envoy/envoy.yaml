@@ -36,8 +36,8 @@ static_resources:
                     cel_config: { enable_string_concat: true }
                 text_format_source:
                   inline_string: "[%START_TIME%] %REQ(:METHOD)% %REQ(:PATH)% status=%RESPONSE_CODE% flags=%RESPONSE_FLAGS% auth=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:auth_method)% app=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:client_app)% sub=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:subject)% key=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:api_key_id)% bucket=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:bucket)% model=%DYNAMIC_METADATA(llm.request:model)% tokens=%DYNAMIC_METADATA(llm.usage:total_tokens)% upstream=%CEL(upstream.address != '' ? (has(upstream.tls_version) && upstream.tls_version != '' ? 'https://' : 'http://') + request.host + request.path : '')%\n"
-          # One OTLP log record per request, sent to the OpenTelemetry Collector
-          # (cluster otel_collector). Written when the request completes, so a
+          # One OTLP log record per request, sent over OTLP/HTTP to the OpenTelemetry
+          # Collector (cluster otel_collector). Written when the request completes, so a
           # streamed response's token usage is included. The record's timestamp is
           # the request start time. Values that are not available (for example no
           # API key on an OAuth2 call, or no identity on a request refused before
@@ -46,9 +46,10 @@ static_resources:
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.access_loggers.open_telemetry.v3.OpenTelemetryAccessLogConfig
               log_name: llm_gateway_requests
-              grpc_service:
-                envoy_grpc: { cluster_name: otel_collector }
-                timeout: 2s
+              # OTLP/HTTP (protobuf). The host in the URI is only the Host header:
+              # Envoy connects to the cluster.
+              http_service:
+                http_uri: { uri: "http://otel-collector:4318/v1/logs", cluster: otel_collector, timeout: 2s }
               formatters: *cel_formatters
               resource_attributes:
                 values:
@@ -290,21 +291,17 @@ static_resources:
       - lb_endpoints:
         - endpoint: { address: { socket_address: { address: llm-access, port_value: 8080 } } }
 
-  # OpenTelemetry Collector, OTLP/gRPC. Local: the otel-collector service in
+  # OpenTelemetry Collector, OTLP/HTTP. Local: the otel-collector service in
   # docker-compose.yaml. Production: a collector that exports to Azure Log Analytics
   # (see otel-collector/azure.yaml).
   - name: otel_collector
     type: STRICT_DNS
     connect_timeout: 2s
-    typed_extension_protocol_options:
-      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
-        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
-        explicit_http_config: { http2_protocol_options: {} }
     load_assignment:
       cluster_name: otel_collector
       endpoints:
       - lb_endpoints:
-        - endpoint: { address: { socket_address: { address: otel-collector, port_value: 4317 } } }
+        - endpoint: { address: { socket_address: { address: otel-collector, port_value: 4318 } } }
 
   - name: idp
     type: STRICT_DNS

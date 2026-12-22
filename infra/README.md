@@ -6,7 +6,7 @@ Deploys the gateway to Azure with [Azure Verified Modules](https://aka.ms/avm) (
 client ──HTTPS──► Container Apps ingress ──► Envoy app ──/v1/<provider>/<model>/, own API key──► Foundry resource per model
                                               │ envoy + rate limit server            primary:   gpt-5.4 · gpt-5.4-mini · gpt-5.4-nano
                                               │                                      secondary: gpt-5.4-mini
-                                              │ otel-collector (sidecar, only with Azure Monitor OTLP ingestion)
+                                              │ otel-collector (sidecar) ──OTLP──► data collection endpoint/rule ──► Log Analytics
                                               ├─ JWKS ──► Microsoft Entra ID
                                               ├─ TCP ──► llm-access app ──Entra token──► PostgreSQL
                                               └─ TLS ──► Azure Managed Redis
@@ -18,17 +18,19 @@ db-init job (manual trigger) ──Entra token──► PostgreSQL: database, ro
 
 | Resource | AVM module | Notes |
 |---|---|---|
-| Log Analytics workspace | `avm/res/operational-insights/workspace` | Container Apps console and system logs. |
+| Log Analytics workspace | `avm/res/operational-insights/workspace` | Access logs (OTLP) and Container Apps logs. |
+| Data collection endpoint | `avm/res/insights/data-collection-endpoint` | OTLP ingestion endpoint for the access logs. Public. Only with `otlpAccessLogs`. |
+| Data collection rule | none: `Microsoft.Insights/dataCollectionRules` | AVM's module has no OTLP sources (`directDataSources`). Takes OTLP logs (stream `Microsoft-OTel-Logs`) and writes them to the workspace. Only with `otlpAccessLogs`. |
 | Container registry (Basic) | `avm/res/container-registry/registry` | Images; pulled with the apps' system-assigned identities (`AcrPull`). No admin user. |
-| Key Vault | `avm/res/key-vault/vault` | Redis access key (a secret written by the template from the database's keys) and the models' API keys. Public endpoint, RBAC. |
+| Key Vault | `avm/res/key-vault/vault` | Redis access key (a secret written by the template from the database's keys) and the models' API keys. Public endpoint, RBAC. No purge protection (`keyVaultPurgeProtection`), so a deleted vault can be purged and its name reused: `az keyvault purge -n <name>`. |
 | Azure Managed Redis (`Balanced_B0`, high availability) | `avm/res/cache/redis-enterprise` | Rate limit counters. TLS on port 10000, Enterprise clustering (one endpoint), access key; public endpoint. Size: `redisSkuName`. |
 | Azure Database for PostgreSQL | `avm/res/db-for-postgre-sql/flexible-server` | Configuration. **Entra authentication only**; public endpoint, firewall allows Azure services. |
 | Microsoft Foundry (one per model, per provider) | `avm/res/cognitive-services/account` | Kind `AIServices`, one model deployment each (see *LLM backend*). API key authentication, public endpoint. The module writes key 1 to Key Vault. |
 | Container Apps environment | `avm/res/app/managed-environment` | Workload profiles (Consumption), no virtual network. |
-| Container app `envoy` | `avm/res/app/container-app` | Public HTTPS ingress → port 10000. Envoy + rate limit server; collector sidecar only with `otlpLogsEndpoint`. |
+| Container app `envoy` | `avm/res/app/container-app` | Public HTTPS ingress → port 10000. Envoy + rate limit server; collector sidecar with `otlpAccessLogs`. |
 | Container app `llm-access` | `avm/res/app/container-app` | Internal TCP ingress: 9001 (ext_authz), 8080 (API keys). |
 | Container Apps job `db-init` | `avm/res/app/job` | Manual trigger; runs the init scripts. |
-| Role assignments | `avm/ptn/authorization/resource-role-assignment` | For the apps' system-assigned identities: `AcrPull`, `Key Vault Secrets User`, and optionally `Monitoring Metrics Publisher` on the DCR. |
+| Role assignments | `avm/ptn/authorization/resource-role-assignment` | For the apps' system-assigned identities: `AcrPull`, `Key Vault Secrets User`, and `Monitoring Metrics Publisher` on the data collection rule. |
 | Entra app registration | none: Microsoft Graph Bicep extension | AVM has no Microsoft Graph modules. [`modules/entra-app.bicep`](modules/entra-app.bicep). Skipped when you pass an existing one. |
 
 ## Identity
@@ -120,7 +122,7 @@ infra/deploy.sh rg-llmgw-dev westeurope
 
 [`deploy.sh`](deploy.sh) runs four steps:
 1. **Infrastructure:** deploys everything except the apps and the job (`DEPLOY_APPS=false`).
-2. **Images:** builds `llm-envoy`, `llm-access` and `db-init` and pushes them to the registry with tag `IMAGE_TAG` (default: the git commit). Imports the OpenTelemetry Collector image when `OTLP_LOGS_ENDPOINT` is set.
+2. **Images:** builds `llm-envoy`, `llm-access` and `db-init` and pushes them to the registry with tag `IMAGE_TAG` (default: the git commit). Imports the OpenTelemetry Collector image, unless `OTLP_ACCESS_LOGS=false`.
 3. **Apps and job:** deploys again with the container apps, the db-init job and their role assignments. On the first run, the apps are bootstrapped first (see *Identity*). After that, the script waits two minutes for the role assignments to take effect.
 4. **Init job:** starts db-init and waits for it.
 
@@ -182,8 +184,9 @@ az containerapp job start -g <rg> -n <dbInitJobName>
 
 ## Access logs
 
-Envoy writes one record per request, with the attributes listed in the main README under *Access logs*. Where it goes depends on `OTLP_LOGS_ENDPOINT`:
-- **Default (empty):** no collector runs. Envoy writes each record as one JSON line to stdout, and Container Apps sends it to the environment's Log Analytics workspace, table `ContainerAppConsoleLogs_CL`. Query it with:
+Envoy writes one record per request, with the attributes listed in the main README under *Access logs*. Where it goes depends on `otlpAccessLogs` (`OTLP_ACCESS_LOGS`):
+- **Default (true): OTLP through a data collection rule.** The OpenTelemetry Collector runs as a sidecar with `otel-collector/azure.yaml`. Envoy sends OTLP/HTTP to it on `127.0.0.1:4318`, and the collector sends it to the data collection endpoint `dce-llmgw-<env>`. The rule `dcr-llmgw-<env>-otlp` writes the records to the Log Analytics workspace, with every attribute as its own field. The collector signs in with Envoy's system-assigned identity, which has `Monitoring Metrics Publisher` on the rule; no keys. Bicep builds the collector's URL from the endpoint's logs ingestion host and the rule's immutable ID (`https://<dce host>/datacollectionRules/<immutable id>/streams/Microsoft-OTLP-Logs/otlp/v1/logs`). The rule is a logs-only version of Microsoft's [OTLP DCE/DCR template](https://github.com/microsoft/AzureMonitorCommunity/blob/master/Azure%20Services/Azure%20Monitor/OpenTelemetry/OTLP_DCE_DCR_ARM_Template.txt), without Application Insights and the Azure Monitor workspace.
+- **`OTLP_ACCESS_LOGS=false`: stdout.** No collector runs. Envoy writes each record as one JSON line to stdout, and Container Apps sends it to the environment's Log Analytics workspace, table `ContainerAppConsoleLogs_CL`. Query it with:
 
   ```kusto
   ContainerAppConsoleLogs_CL
@@ -194,14 +197,14 @@ Envoy writes one record per request, with the attributes listed in the main READ
             status = toint(r["http.response.status_code"]), tokens = toint(r["gen_ai.usage.total_tokens"])
   ```
 
-- **Structured records in Azure Monitor:** create Application Insights with OTLP support, as described in the main README under *Access logs*. Then set `OTLP_LOGS_ENDPOINT` and `OTLP_DCR_RESOURCE_ID`. The OpenTelemetry Collector then runs as a sidecar with `otel-collector/azure.yaml`, Envoy sends OTLP to it on `127.0.0.1:4317` instead of writing to stdout, and Envoy's system-assigned identity gets `Monitoring Metrics Publisher` on the DCR.
+  Container Apps sends these with the workspace's shared key. The workspace has local authentication turned off (the AVM module's default, `disableLocalAuth: true`), so it refuses them, without an error: turn it on (`features: { disableLocalAuth: false }`), or send the environment's logs with a diagnostic setting (`destination: 'azure-monitor'`).
 
 Bicep picks the logger by setting the sampling of the two loggers in `envoy.azure.yaml` to 100 and 0 percent (`__STDOUT_ACCESS_LOG_PERCENT__`, `__OTLP_ACCESS_LOG_PERCENT__`).
 
 ## How the configuration gets to the containers
 
 - **Envoy:** `envoy/envoy.azure.yaml` is a copy of `envoy.yaml` for Azure, plus the provider routes and clusters. Bicep fills in its `__PLACEHOLDERS__` and mounts it as a Container Apps secret volume at `/etc/envoy-azure/envoy.yaml`. **Keep it in step with `envoy.yaml`.**
-- **Collector** (only with `otlpLogsEndpoint`): its configuration is mounted the same way at `/etc/otelcol/`.
+- **Collector** (only with `otlpAccessLogs`): its configuration is mounted the same way at `/etc/otelcol/`.
 - **Redeploys:** a change to either configuration starts a new revision (`CONFIG_HASH`).
 - **llm-access:** configured with `ACCESS_*` environment variables, as in `.env.example`.
 

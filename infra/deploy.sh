@@ -2,8 +2,8 @@
 # Deploys the LLM gateway to Azure in four steps:
 #   1. infrastructure (main.bicep with DEPLOY_APPS=false)
 #   2. images: builds llm-envoy, llm-access and db-init with Docker and pushes them
-#      to the registry; imports the OpenTelemetry Collector image (only with
-#      OTLP_LOGS_ENDPOINT: without it Envoy logs to stdout and no collector runs)
+#      to the registry; imports the OpenTelemetry Collector image (not with
+#      OTLP_ACCESS_LOGS=false: then Envoy logs to stdout and no collector runs)
 #   3. everything, including the container apps and the db-init job (DEPLOY_APPS=true).
 #      The apps use system-assigned identities, which only exist once the app does:
 #      an app that doesn't exist yet is first deployed with a public placeholder
@@ -15,8 +15,8 @@
 #
 # Needs: Azure CLI (signed in, with the containerapp extension), Bicep 0.38 or later
 # (az bicep upgrade), Docker. Parameters come from infra/main.bicepparam, which
-# reads environment variables: LLMGW_ENV, ENTRA_API_APP_ID, OTLP_LOGS_ENDPOINT,
-# OTLP_DCR_RESOURCE_ID. The model providers are set in main.bicepparam (llmProviders). IMAGE_TAG defaults to the git commit.
+# reads environment variables: LLMGW_ENV, ENTRA_API_APP_ID, OTLP_ACCESS_LOGS.
+# The model providers are set in main.bicepparam (llmProviders). IMAGE_TAG defaults to the git commit.
 set -euo pipefail
 
 rg=${1:?usage: infra/deploy.sh <resource-group> [location]}
@@ -29,7 +29,6 @@ if [ -z "${IMAGE_TAG:-}" ]; then
   [ -z "$(git status --porcelain)" ] || IMAGE_TAG="$IMAGE_TAG-dirty-$(date +%Y%m%d%H%M%S)"
 fi
 export IMAGE_TAG
-otel_image=otel/opentelemetry-collector-contrib:0.167.0   # = otelCollectorImage in main.bicep
 deployment=llmgw-$LLMGW_ENV
 
 bicep_version=$(az bicep version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
@@ -51,6 +50,7 @@ az group create -n "$rg" -l "$location" -o none
 DEPLOY_APPS=false deploy
 registry=$(output registryName)
 server=$(output registryLoginServer)
+otel_image=$(output otelCollectorImage)   # empty with OTLP_ACCESS_LOGS=false
 
 echo "== 2/4 images ($server, tag $IMAGE_TAG)"
 az acr login -n "$registry"
@@ -61,7 +61,7 @@ build() { # <image> <dockerfile> <context>
 build llm-envoy envoy/Dockerfile envoy
 build llm-access llm-access/Dockerfile llm-access
 build db-init db-init/Dockerfile .
-if [ -n "${OTLP_LOGS_ENDPOINT:-}" ]; then
+if [ -n "$otel_image" ]; then
   az acr import -n "$registry" --source "docker.io/$otel_image" --image "$otel_image" --force -o none
 fi
 

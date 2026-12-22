@@ -2,11 +2,13 @@
 // Container Apps, Azure Managed Redis for the counters, Azure Database for
 // PostgreSQL for the configuration, and Microsoft Entra ID as the identity
 // provider. Every Azure resource is an Azure Verified Module (AVM), except the
-// Key Vault secret with the Redis key. Workloads use system-assigned managed
+// Key Vault secret with the Redis key and the data collection rule for the access
+// logs (AVM's module has no OTLP sources). Workloads use system-assigned managed
 // identities only.
 //
 // Stages, run by deploy.sh:
-//   deployApps=false  registry, Key Vault, Redis, PostgreSQL, Log Analytics,
+//   deployApps=false  registry, Key Vault, Redis, PostgreSQL, Log Analytics (with
+//                     the data collection endpoint and rule for the access logs),
 //                     Container Apps environment, Entra app
 //   deployApps=true   the same, plus the Envoy and llm-access container apps, the
 //                     db-init job and their role assignments; needs the images in
@@ -43,7 +45,7 @@ param imageTag string = 'latest'
 @description('Comma-separated apps to deploy with a public placeholder image, so their system-assigned identities exist and get their roles before the real image is pulled: any of envoy, llm-access, db-init. deploy.sh sets it for apps that don\'t exist yet.')
 param bootstrap string = ''
 
-@description('OpenTelemetry Collector image (repository:tag) in the registry; deploy.sh imports it. Only used with otlpLogsEndpoint.')
+@description('OpenTelemetry Collector image (repository:tag) in the registry; deploy.sh imports it. Only used with otlpAccessLogs.')
 param otelCollectorImage string = 'otel/opentelemetry-collector-contrib:0.167.0'
 
 // Microsoft Entra ID -----------------------------------------------------------
@@ -146,19 +148,16 @@ param envoyMaxReplicas int = 5
 param llmAccessMinReplicas int = 1
 param llmAccessMaxReplicas int = 5
 
-@description('Key Vault purge protection. A purge-protected vault blocks its name for 90 days after deletion.')
-param keyVaultPurgeProtection bool = true
+@description('Key Vault purge protection. A purge-protected vault blocks its name for 90 days after deletion; without it, a deleted vault can be purged (az keyvault purge). Can\'t be turned off on a vault that has it.')
+param keyVaultPurgeProtection bool = false
 
 @description('Days of logs kept in Log Analytics.')
 param logRetentionDays int = 30
 
 // Access logs (OpenTelemetry) --------------------------------------------------
 
-@description('Azure Monitor OTLP logs endpoint (Application Insights > OTLP Connection Info). Empty: the collector writes the records to the console log instead.')
-param otlpLogsEndpoint string = ''
-
-@description('Resource ID of the data collection rule behind otlpLogsEndpoint. Envoy\'s identity gets Monitoring Metrics Publisher on it.')
-param otlpDataCollectionRuleResourceId string = ''
+@description('Send the access logs over OTLP to Azure Monitor: a data collection endpoint and rule write them to the Log Analytics workspace, and the OpenTelemetry Collector runs as a sidecar of Envoy. false: Envoy writes them to stdout, for the Container Apps console log.')
+param otlpAccessLogs bool = true
 
 // ---------------------------------------------------------------------------
 // Names
@@ -168,8 +167,10 @@ var suffix = uniqueString(subscription().id, resourceGroup().id, environmentName
 var base = '${namePrefix}-${environmentName}'
 var names = {
   logAnalytics: 'log-${base}'
+  dataCollectionEndpoint: 'dce-${base}'
+  dataCollectionRule: 'dcr-${base}-otlp'
   registry: take('cr${namePrefix}${environmentName}${suffix}', 50)
-  keyVault: take('kv${namePrefix}${environmentName}${suffix}', 24)
+  keyVault: take('kv-${base}-${take(suffix, 6)}', 24) // at most 24 characters
   redis: 'amr-${base}-${take(suffix, 6)}'
   postgres: 'psql-${base}-${take(suffix, 6)}'
   environment: 'cae-${base}'
@@ -181,7 +182,7 @@ var names = {
 
 var databaseName = 'access'
 var redisKeySecretName = 'redis-primary-key'
-var useAzureMonitor = !empty(otlpLogsEndpoint)
+var useAzureMonitor = otlpAccessLogs
 
 // Every model of every provider. One Foundry resource per model, so that every model
 // has its own API key.
@@ -216,6 +217,61 @@ module logAnalytics 'br/public:avm/res/operational-insights/workspace:0.16.2' = 
     dataRetention: logRetentionDays
   }
 }
+
+// Access logs over OTLP (otlpAccessLogs), with Azure Monitor's native OTLP
+// ingestion: the collector sends OTLP/HTTP to the data collection endpoint (DCE),
+// and the data collection rule (DCR) writes the records to the workspace. No keys:
+// the collector signs in with Envoy's system-assigned identity, which gets
+// Monitoring Metrics Publisher on the DCR (otlpPublisher).
+module dataCollectionEndpoint 'br/public:avm/res/insights/data-collection-endpoint:0.5.1' = if (useAzureMonitor) {
+  name: 'dataCollectionEndpoint'
+  params: {
+    name: names.dataCollectionEndpoint
+    location: location
+    tags: tags
+    publicNetworkAccess: 'Enabled' // the collector has no private network path
+  }
+}
+
+// For the DCE's logs ingestion host, which the module doesn't output.
+resource dataCollectionEndpointRef 'Microsoft.Insights/dataCollectionEndpoints@2024-03-11' existing = if (useAzureMonitor) {
+  name: names.dataCollectionEndpoint
+  dependsOn: [dataCollectionEndpoint]
+}
+
+// Not AVM: avm/res/insights/data-collection-rule has no directDataSources, the
+// sources for data sent straight to the DCE. Logs only, after Microsoft's template
+// (https://github.com/microsoft/AzureMonitorCommunity, Azure Services/Azure
+// Monitor/OpenTelemetry/OTLP_DCE_DCR_ARM_Template.txt) without its Application
+// Insights reference and the Azure Monitor workspace, which only metrics need.
+resource otlpDataCollectionRule 'Microsoft.Insights/dataCollectionRules@2024-03-11' = if (useAzureMonitor) {
+  name: names.dataCollectionRule
+  location: location
+  tags: tags
+  properties: {
+    description: 'Envoy access logs, sent over OTLP by the OpenTelemetry Collector'
+    dataCollectionEndpointId: dataCollectionEndpoint!.outputs.resourceId
+    directDataSources: {
+      otelLogs: [
+        {
+          name: 'otelLogs'
+          streams: ['Microsoft-OTel-Logs']
+          enrichWithResourceAttributes: ['*'] // service.name as a column
+        }
+      ]
+    }
+    destinations: {
+      logAnalytics: [{ name: 'workspace', workspaceResourceId: logAnalytics.outputs.resourceId }]
+    }
+    dataFlows: [{ streams: ['Microsoft-OTel-Logs'], destinations: ['workspace'] }]
+  }
+}
+
+// The collector's logs URL (AZURE_MONITOR_LOGS_ENDPOINT in otel-collector/azure.yaml).
+// The stream in the URL is Microsoft-OTLP-Logs, as Microsoft documents it.
+var otlpLogsEndpoint = useAzureMonitor
+  ? '${dataCollectionEndpointRef!.properties.logsIngestion.endpoint}/datacollectionRules/${otlpDataCollectionRule!.properties.immutableId}/streams/Microsoft-OTLP-Logs/otlp/v1/logs'
+  : ''
 
 // ---------------------------------------------------------------------------
 // Microsoft Entra ID: the gateway's app registration
@@ -711,11 +767,10 @@ module dbInitAcrPull 'br/public:avm/ptn/authorization/resource-role-assignment:0
 }
 
 // The collector sends the access logs to the data collection rule.
-module otlpPublisher 'br/public:avm/ptn/authorization/resource-role-assignment:0.1.2' = if (deployApps && useAzureMonitor && !empty(otlpDataCollectionRuleResourceId)) {
+module otlpPublisher 'br/public:avm/ptn/authorization/resource-role-assignment:0.1.2' = if (deployApps && useAzureMonitor) {
   name: 'otlpPublisher'
-  scope: resourceGroup(split(otlpDataCollectionRuleResourceId, '/')[2], split(otlpDataCollectionRuleResourceId, '/')[4])
   params: {
-    resourceId: otlpDataCollectionRuleResourceId
+    resourceId: otlpDataCollectionRule.id
     principalId: envoyApp!.outputs.systemAssignedMIPrincipalId!
     principalType: 'ServicePrincipal'
     roleName: 'Monitoring Metrics Publisher'
@@ -744,6 +799,12 @@ output registryLoginServer string = registryServer
 output envoyAppName string = names.envoyApp
 output llmAccessAppName string = names.llmAccessApp
 output dbInitJobName string = names.dbInitJob
+
+@description('OpenTelemetry Collector image for deploy.sh to import; empty without otlpAccessLogs.')
+output otelCollectorImage string = useAzureMonitor ? otelCollectorImage : ''
+
+@description('Resource ID of the data collection rule for the access logs; empty without otlpAccessLogs.')
+output otlpDataCollectionRuleId string = useAzureMonitor ? otlpDataCollectionRule.id : ''
 output postgresServerName string = postgres.outputs.name
 output postgresFqdn string = postgresFqdn
 

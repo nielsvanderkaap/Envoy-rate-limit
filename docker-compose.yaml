@@ -41,7 +41,7 @@ services:
     entrypoint: ["/usr/local/bin/fake-llm"]
     depends_on: [llm-access]
 
-  # Receives Envoy's access logs (OTLP/gRPC) and prints them. Production uses
+  # Receives Envoy's access logs (OTLP/HTTP, port 4318) and prints them. Production uses
   # otel-collector/azure.yaml, which sends them to Azure Log Analytics.
   otel-collector:
     image: otel/opentelemetry-collector-contrib:0.167.0

@@ -41,13 +41,9 @@ param entraAppRoleAssignmentRequired = false
 // [{ objectId: '<group object ID>', principalName: 'llm-gateway-operators', principalType: 'Group' }]
 param postgresEntraAdmins = []
 
-// PostgreSQL's region, if the resource group's region doesn't accept new flexible
-// servers for your subscription (the deployment then fails with "Version should be in: []").
-param postgresLocation = readEnvironmentVariable('POSTGRES_LOCATION', 'swedencentral')
-
-// Access logs to Azure Monitor (optional; see infra/README.md).
-param otlpLogsEndpoint = readEnvironmentVariable('OTLP_LOGS_ENDPOINT', '')
-param otlpDataCollectionRuleResourceId = readEnvironmentVariable('OTLP_DCR_RESOURCE_ID', '')
+// Access logs over OTLP to Azure Monitor, through a data collection rule (see
+// infra/README.md, "Access logs"). OTLP_ACCESS_LOGS=false: to stdout instead.
+param otlpAccessLogs = bool(readEnvironmentVariable('OTLP_ACCESS_LOGS', 'true'))
 
 param tags = {
   workload: 'llm-gateway'
