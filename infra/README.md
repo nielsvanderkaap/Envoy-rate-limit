@@ -11,7 +11,7 @@ client ──HTTPS──► Container Apps ingress ──► Envoy app ──/v1
                                               ├─ TCP ──► llm-access app ──Entra token──► PostgreSQL
                                               └─ TLS ──► Azure Managed Redis
 
-browser ──HTTPS──► portal app (nginx + React) ──/v1/me, /v1/api-keys, /v1/admin/──► Envoy app
+browser ──HTTPS──► portal app (nginx + React) ──/v1/me, /v1/admin/──► Envoy app
    └──── sign-in (authorization code + PKCE) ──► Microsoft Entra ID
 
 db-init job (manual trigger) ──Entra token──► PostgreSQL: database, roles, migrations, grants, portal client application
@@ -40,7 +40,7 @@ db-init job (manual trigger) ──Entra token──► PostgreSQL: database, ro
 
 ## Identity
 
-**Callers: Microsoft Entra ID.** `main.bicep` creates an app registration for the gateway (or uses yours: `ENTRA_API_APP_ID`) that issues **v2.0** access tokens. It has a delegated scope `Gateway.Access` (users) and an application role `Gateway.Access.All` (client credentials); Entra requires different values. It also has the app roles llm-access checks, for users and applications: `Gateway.Admin` (the admin API) and `Gateway.User` (self-service API keys). Assign them in the enterprise application (**Users and groups**, or an application permission for apps); Entra puts them in the token's `roles` claim. Envoy's `jwt_authn` checks the following, taking the values from [`envoy/envoy.azure.yaml`](../envoy/envoy.azure.yaml):
+**Callers: Microsoft Entra ID.** `main.bicep` creates an app registration for the gateway (or uses yours: `ENTRA_API_APP_ID`) that issues **v2.0** access tokens. It has a delegated scope `Gateway.Access` (users) and an application role `Gateway.Access.All` (client credentials); Entra requires different values. It also has the app roles llm-access checks, for users and applications: `Gateway.Admin` (the admin API) and `Gateway.User` (their own API keys in the admin API). Assign them in the enterprise application (**Users and groups**, or an application permission for apps); Entra puts them in the token's `roles` claim. Envoy's `jwt_authn` checks the following, taking the values from [`envoy/envoy.azure.yaml`](../envoy/envoy.azure.yaml):
 
 - **Issuer:** `https://login.microsoftonline.com/<tenant>/v2.0`
 - **Audience:** the app's client ID or its application ID URI
@@ -151,8 +151,8 @@ for m in primary/gpt-5.4 primary/gpt-5.4-mini primary/gpt-5.4-nano secondary/gpt
   admin PUT "models/$m" '{"monthly_token_limit": 50000000}'      # global limit, optional
 done
 admin PUT 'clients/<client app id>' '{"name": "Chat application", "self_service": true}'
-admin PUT 'clients/<client app id>/limits/primary/gpt-5.4' '{"bucket": {"requests": 500, "tokens": 2000000}, "client": {"tokens": 20000000}}'
-admin PUT 'clients/<client app id>/limits/*' '{"bucket": {"tokens": 5000000}}'
+admin PUT 'clients/<client app id>/limits/primary/gpt-5.4' '{"bucket_tokens": 2000000, "client_tokens": 20000000}'
+admin PUT 'clients/<client app id>/limits/*' '{"bucket_tokens": 5000000}'
 ```
 
 Or with SQL:
@@ -161,12 +161,10 @@ Or with SQL:
 insert into models (id) values
   ('primary/gpt-5.4'), ('primary/gpt-5.4-mini'), ('primary/gpt-5.4-nano'), ('secondary/gpt-5.4-mini');
 insert into client_applications (id, name, self_service) values ('<client app id>', 'Chat application', true);
-insert into model_limits (client_app_id, model, scope, kind, amount) values
-  ('<client app id>', 'primary/gpt-5.4',        'bucket', 'requests', 500),
-  ('<client app id>', 'primary/gpt-5.4',        'bucket', 'tokens',   2000000),
-  ('<client app id>', 'primary/gpt-5.4',        'client', 'tokens',   20000000),
-  ('<client app id>', 'primary/gpt-5.4-mini',   'bucket', 'tokens',   5000000),
-  ('<client app id>', 'secondary/gpt-5.4-mini', 'bucket', 'tokens',   5000000);
+insert into model_limits (client_app_id, model, bucket_tokens, client_tokens) values
+  ('<client app id>', 'primary/gpt-5.4',        2000000, 20000000),
+  ('<client app id>', 'primary/gpt-5.4-mini',   5000000, null),
+  ('<client app id>', 'secondary/gpt-5.4-mini', 5000000, null);
 ```
 
 PostgreSQL accepts Entra sign-ins only. To run SQL:
@@ -250,7 +248,7 @@ Not yet deployed to Azure. Checked locally:
 - **Bicep:** `bicep build` (0.50.24) of `main.bicep` without warnings, and `bicep build-params` of `main.bicepparam`.
 - **Envoy:** `envoy --mode validate` on `envoy.azure.yaml` with the host names filled in. The same rendering, with local addresses and test models, ran in the local stack against a fake Foundry with TLS for four models on two providers:
   - **Routing:** each path reached its own host on `/openai/v1/...` with its own `api-key`, a client's `api-key` header was overwritten, and the body's `model` was unchanged.
-  - **Separate limits:** a limit of 2 requests on `secondary/gpt-4o-mini` gave `429` on the third call, while `primary/gpt-4o-mini` went on.
+  - **Separate limits:** a used-up limit on `secondary/gpt-4o-mini` gave `429`, while `primary/gpt-4o-mini` went on.
   - **Authentication:** API keys and OAuth2 worked on the model paths. A missing or invalid token got `401`.
   - **Unknown paths:** got the JSON `404` without calls to llm-access or the rate limit server.
   - **Access logs:** showed the path the client called and the model `secondary/gpt-4o-mini`.
@@ -270,5 +268,5 @@ Not yet deployed to Azure. Checked locally:
 - **The gpt-5.4 models retire in September 2027** (Microsoft's announced date). Plan the switch to a newer version in `llmProviders` and `envoy.azure.yaml`.
 - **API keys are long-lived secrets.** Anyone with a key can call that model directly from the internet. Rotate them regularly (see *LLM backend*).
 - **Paths differ from OpenAI's:** clients set the base URL per model (`https://<gateway>/v1/<provider>/<model>`). The local setup (`envoy.yaml`) keeps `/v1/...` with the model from the body.
-- **Requests without a body** (for example `GET /v1/primary/gpt-5.4/models`) pass the gateway, because the route names the model, and go to that model's Foundry resource as they are. They count as requests.
+- **Requests without a body** (for example `GET /v1/primary/gpt-5.4/models`) pass the gateway, because the route names the model, and go to that model's Foundry resource as they are. They need a budget for the model but use none of it.
 - **The PostgreSQL defaults are small:** Burstable `Standard_B1ms`, no high availability. Change `postgresSkuName`, `postgresTier` and the module's `highAvailability` for production.

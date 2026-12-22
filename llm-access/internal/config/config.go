@@ -38,9 +38,6 @@ type Database struct {
 type Auth struct {
 	// JWT claims holding the OAuth2 client id; the first non-empty one is used.
 	ClientIDClaims []string `env:"ACCESS_AUTH_CLIENT_ID_CLAIMS"`
-	// Give users without a bucket mapping a personal bucket on first use.
-	// When false, they are refused with 403.
-	AutoCreateBuckets bool `env:"ACCESS_AUTH_AUTO_CREATE_BUCKETS"`
 	// JWT claim with the caller's roles (Entra app roles): a list, or a
 	// space-separated string.
 	RolesClaim string `env:"ACCESS_AUTH_ROLES_CLAIM"`
@@ -66,11 +63,10 @@ func Default() Config {
 		Listen:   Listen{GRPC: ":9001", HTTP: ":8080"},
 		Database: Database{MaxConns: 10},
 		Auth: Auth{
-			ClientIDClaims:    []string{"client_id", "azp"},
-			AutoCreateBuckets: true,
-			RolesClaim:        "roles",
-			AdminRole:         "Gateway.Admin",
-			UserRole:          "Gateway.User",
+			ClientIDClaims: []string{"client_id", "azp"},
+			RolesClaim:     "roles",
+			AdminRole:      "Gateway.Admin",
+			UserRole:       "Gateway.User",
 		},
 		Cache: Cache{
 			TTL:            30 * time.Second,

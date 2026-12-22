@@ -24,8 +24,8 @@ docs {
   ```
 
   Every folder can be run again on the same stack. Chat calls use `{{model}}` (gpt-4.1),
-  which falls under chat-app's large `'*'` budget; gpt-4o has only 5 requests and 1000
-  tokens per month per bucket, and e2e.sh uses those up for alice and bob.
+  which falls under chat-app's large `'*'` budget; gpt-4o has only 1000 tokens per month
+  per bucket, and e2e.sh uses those up for alice and bob.
 
   The fake LLM streams an OpenAI-style SSE response; the `x-fake-tokens` header picks
   `usage.total_tokens`.

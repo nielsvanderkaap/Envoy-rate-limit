@@ -2,36 +2,28 @@ package store
 
 import (
 	"reflect"
+	"strings"
 	"testing"
-
-	"example.com/llm-access/internal/limits"
 )
 
-func TestPickLimits(t *testing.T) {
-	rows := []limitRow{
-		{"gpt-4o", ScopeBucket, "requests", 5},
-		{"gpt-4o", ScopeBucket, "tokens", 1000},
-		{"*", ScopeBucket, "tokens", 99},
-		{"*", ScopeClient, "tokens", 5000},
-		{"gpt-4o", ScopeBucket, "unknown", 1}, // ignored
+func TestPickBudgets(t *testing.T) {
+	n := func(v int64) *int64 { return &v }
+	rows := []ModelLimits{
+		{Model: "gpt-4o", BucketTokens: n(1000)},
+		{Model: "*", BucketTokens: n(99), ClientTokens: n(5000)},
 	}
 
-	// Each scope picks the model's own rows, or else '*'.
-	m, ls := pickLimits(rows, "gpt-4o", ScopeBucket)
-	want := []limits.Limit{{Kind: limits.Requests, Amount: 5}, {Kind: limits.Tokens, Amount: 1000}}
-	if m != "gpt-4o" || !reflect.DeepEqual(ls, want) {
-		t.Fatalf("bucket: %q %v", m, ls)
+	// Each kind comes from the model's own row, or else from '*'.
+	bucket, client := pickBudgets(rows, "gpt-4o")
+	if !reflect.DeepEqual(bucket, &Budget{"gpt-4o", 1000}) || !reflect.DeepEqual(client, &Budget{"*", 5000}) {
+		t.Fatalf("gpt-4o: %v %v", bucket, client)
 	}
-	m, ls = pickLimits(rows, "gpt-4o", ScopeClient)
-	if m != "*" || !reflect.DeepEqual(ls, []limits.Limit{{Kind: limits.Tokens, Amount: 5000}}) {
-		t.Fatalf("client: %q %v", m, ls)
+	bucket, client = pickBudgets(rows, "gpt-4.1")
+	if !reflect.DeepEqual(bucket, &Budget{"*", 99}) || !reflect.DeepEqual(client, &Budget{"*", 5000}) {
+		t.Fatalf("fallback: %v %v", bucket, client)
 	}
-	m, ls = pickLimits(rows, "gpt-4.1", ScopeBucket)
-	if m != "*" || !reflect.DeepEqual(ls, []limits.Limit{{Kind: limits.Tokens, Amount: 99}}) {
-		t.Fatalf("fallback: %q %v", m, ls)
-	}
-	if m, ls = pickLimits(nil, "gpt-4o", ScopeBucket); m != "" || ls != nil {
-		t.Fatalf("none: %q %v", m, ls)
+	if bucket, client = pickBudgets(nil, "gpt-4o"); bucket != nil || client != nil {
+		t.Fatalf("none: %v %v", bucket, client)
 	}
 }
 
@@ -41,11 +33,34 @@ func TestClientAllowed(t *testing.T) {
 		want bool
 	}{
 		{ModelAccess{}, false},
-		{ModelAccess{BucketModel: "*"}, true},
-		{ModelAccess{ClientModel: "gpt-4o"}, true},
+		{ModelAccess{Bucket: &Budget{"*", 1}}, true},
+		{ModelAccess{Client: &Budget{"gpt-4o", 1}}, true},
 	} {
 		if got := tc.a.ClientAllowed(); got != tc.want {
 			t.Errorf("%+v: %v", tc.a, got)
 		}
+	}
+}
+
+func TestBucketID(t *testing.T) {
+	alice := BucketID("chat-app", "alice")
+	if len(alice) != 32 || strings.Trim(alice, "0123456789abcdef") != "" {
+		t.Fatalf("not 32 hex characters: %q", alice)
+	}
+	if BucketID("chat-app", "alice") != alice {
+		t.Fatal("not stable")
+	}
+	// A user, another client application's user and a client application's own keys
+	// all differ, also where joining the parts naively would collide.
+	ids := map[string]bool{}
+	for _, in := range [][2]string{
+		{"chat-app", "alice"}, {"batch-app", "alice"}, {"chat-app", "bob"},
+		{"chat-app", ""}, {"batch-app", ""}, {"a:b", "c"}, {"a", "b:c"}, {"a:1:b", ""}, {"a", "1:b"},
+	} {
+		id := BucketID(in[0], in[1])
+		if ids[id] {
+			t.Fatalf("duplicate bucket id for %q", in)
+		}
+		ids[id] = true
 	}
 }

@@ -53,7 +53,6 @@ export default defineConfig({
     strictPort: true,
     proxy: {
       '/v1/me': { target: api, changeOrigin: true },
-      '/v1/api-keys': { target: api, changeOrigin: true },
       '/v1/admin/': { target: api, changeOrigin: true },
     },
   },

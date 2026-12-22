@@ -1,7 +1,7 @@
 // Command llm-access serves, for Envoy:
 //   - gRPC: external authorization (OAuth2 + API keys), which also returns the limits
 //     the Envoy rate limit server enforces
-//   - HTTP: the self-service API key endpoints, the admin API and /v1/me (reached
+//   - HTTP: the admin API, with users' own API keys, and /v1/me (reached
 //     only through Envoy)
 //
 // Settings come from ACCESS_* environment variables (e.g. ACCESS_DATABASE_URL,
@@ -24,7 +24,6 @@ import (
 	"google.golang.org/grpc"
 
 	"example.com/llm-access/internal/admin"
-	"example.com/llm-access/internal/apikeys"
 	"example.com/llm-access/internal/authz"
 	"example.com/llm-access/internal/cache"
 	"example.com/llm-access/internal/config"
@@ -64,11 +63,10 @@ func main() {
 
 	gs := grpc.NewServer()
 	authv3.RegisterAuthorizationServer(gs, authz.New(authz.Config{
-		ClientIDClaims:    cfg.Auth.ClientIDClaims,
-		AutoCreateBuckets: cfg.Auth.AutoCreateBuckets,
-		RolesClaim:        cfg.Auth.RolesClaim,
-		AdminRole:         cfg.Auth.AdminRole,
-		UserRole:          cfg.Auth.UserRole,
+		ClientIDClaims: cfg.Auth.ClientIDClaims,
+		RolesClaim:     cfg.Auth.RolesClaim,
+		AdminRole:      cfg.Auth.AdminRole,
+		UserRole:       cfg.Auth.UserRole,
 	}, st, principals, models))
 
 	lis, err := net.Listen("tcp", cfg.Listen.GRPC)
@@ -78,8 +76,7 @@ func main() {
 	go func() { log.Fatal(gs.Serve(lis)) }()
 
 	mux := http.NewServeMux()
-	(&apikeys.Handler{Store: st}).Register(mux)
-	(&admin.Handler{Store: st, AutoCreateBuckets: cfg.Auth.AutoCreateBuckets}).Register(mux)
+	(&admin.Handler{Store: st}).Register(mux)
 	(&me.Handler{Store: st}).Register(mux)
 	hs := &http.Server{
 		Addr:              cfg.Listen.HTTP,

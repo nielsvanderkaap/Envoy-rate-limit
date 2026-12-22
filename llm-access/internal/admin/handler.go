@@ -1,8 +1,10 @@
-// Package admin is the admin API (/v1/admin/...): models with their global limits,
-// client applications with their limits, and the API keys of every user and client
-// application. It runs behind Envoy: ext_authz has already checked the caller's
-// admin role and set the x-gw-* headers, so the service must only be reachable
-// through Envoy. Changes reach ext_authz within ACCESS_CACHE_TTL.
+// Package admin is the management API (/v1/admin/...): models with their global
+// limits, client applications with their limits, and API keys. Administrators may
+// use all of it. Users with the user role may manage their own API keys, and only
+// those, in their own client application when it allows self-service
+// (/v1/admin/clients/{client}/api-keys). It runs behind Envoy: ext_authz has
+// already checked the caller and set the x-gw-* headers, so the service must only
+// be reachable through Envoy. Changes reach ext_authz within ACCESS_CACHE_TTL.
 package admin
 
 import (
@@ -13,7 +15,6 @@ import (
 	"strings"
 	"unicode"
 
-	"example.com/llm-access/internal/apikeys"
 	"example.com/llm-access/internal/authz"
 	"example.com/llm-access/internal/httpapi"
 	"example.com/llm-access/internal/store"
@@ -21,9 +22,6 @@ import (
 
 type Handler struct {
 	Store *store.Store
-	// As ACCESS_AUTH_AUTO_CREATE_BUCKETS: give a user without a bucket a personal
-	// one when an administrator creates a key for them.
-	AutoCreateBuckets bool
 }
 
 func (h *Handler) Register(mux *http.ServeMux) {
@@ -41,26 +39,38 @@ func (h *Handler) Register(mux *http.ServeMux) {
 		"GET /v1/admin/clients/{client}/limits":               h.listLimits,
 		"PUT /v1/admin/clients/{client}/limits/{model...}":    h.putLimits,
 		"DELETE /v1/admin/clients/{client}/limits/{model...}": h.deleteLimits,
-
+	} {
+		mux.Handle(pattern, authorized(fn, false))
+	}
+	// Users may manage their own keys here too (see ownKeys).
+	for pattern, fn := range map[string]http.HandlerFunc{
 		"GET /v1/admin/clients/{client}/api-keys":         h.listKeys,
 		"POST /v1/admin/clients/{client}/api-keys":        h.createKey,
 		"DELETE /v1/admin/clients/{client}/api-keys/{id}": h.revokeKey,
 	} {
-		mux.Handle(pattern, adminOnly(fn))
+		mux.Handle(pattern, authorized(fn, true))
 	}
 }
 
-// adminOnly checks the headers ext_authz set (defence in depth: ext_authz already
-// refused everyone else) and logs every change with the administrator's sub.
-func adminOnly(next http.HandlerFunc) http.Handler {
+// authorized checks the headers ext_authz set (defence in depth: ext_authz already
+// refused everyone else) and logs every change with the caller's sub. Administrators
+// may call everything; with users set, so may users of the client application in
+// the path.
+func authorized(next http.HandlerFunc, users bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get(authz.HeaderMethod) != authz.MethodOAuth2 || r.Header.Get(authz.HeaderSubject) == "" {
 			httpapi.WriteError(w, http.StatusUnauthorized, "the admin API requires an OAuth2 access token")
 			return
 		}
 		if !authz.HasRole(r.Header, authz.RoleAdmin) {
-			httpapi.WriteError(w, http.StatusForbidden, "the admin API requires the admin role")
-			return
+			if !users || !authz.HasRole(r.Header, authz.RoleUser) {
+				httpapi.WriteError(w, http.StatusForbidden, "the admin API requires the admin role")
+				return
+			}
+			if r.PathValue("client") != r.Header.Get(authz.HeaderClientApp) {
+				httpapi.WriteError(w, http.StatusForbidden, "users can only manage the API keys of their own client application")
+				return
+			}
 		}
 		if r.Method == http.MethodGet {
 			next(w, r)
@@ -172,8 +182,8 @@ func (h *Handler) deleteClient(w http.ResponseWriter, r *http.Request) {
 // --- Limits of a client application -------------------------------------------
 
 type limitsRequest struct {
-	Bucket *store.Amounts `json:"bucket"` // per bucket: a user's personal bucket, or a shared one
-	Client *store.Amounts `json:"client"` // all buckets of the client application together; tokens only
+	BucketTokens *int64 `json:"bucket_tokens"` // per bucket: each user's, and the client application's own
+	ClientTokens *int64 `json:"client_tokens"` // all buckets of the client application together
 }
 
 func (h *Handler) listLimits(w http.ResponseWriter, r *http.Request) {
@@ -189,34 +199,16 @@ func (h *Handler) listLimits(w http.ResponseWriter, r *http.Request) {
 // putLimits replaces the client application's limits for one model, or for '*'
 // (every registered model without its own limits).
 func (h *Handler) putLimits(w http.ResponseWriter, r *http.Request) {
-	ml := store.ModelLimits{Model: r.PathValue("model")}
 	var req limitsRequest
-	if !httpapi.Decode(w, r, &req, true) {
+	if !httpapi.Decode(w, r, &req, true) ||
+		!validAmount(w, "bucket_tokens", req.BucketTokens) || !validAmount(w, "client_tokens", req.ClientTokens) {
 		return
 	}
-	ml.Bucket, ml.Client = req.Bucket, req.Client
-	if ml.Client != nil && ml.Client.Requests != nil {
-		httpapi.WriteError(w, http.StatusBadRequest, "client-level limits are tokens only")
+	if req.BucketTokens == nil && req.ClientTokens == nil {
+		httpapi.WriteError(w, http.StatusBadRequest, "set bucket_tokens, client_tokens or both; DELETE takes the model away")
 		return
 	}
-	n := 0
-	for name, v := range map[string]*int64{
-		"bucket.requests": field(ml.Bucket, func(a *store.Amounts) *int64 { return a.Requests }),
-		"bucket.tokens":   field(ml.Bucket, func(a *store.Amounts) *int64 { return a.Tokens }),
-		"client.tokens":   field(ml.Client, func(a *store.Amounts) *int64 { return a.Tokens }),
-	} {
-		if !validAmount(w, name, v) {
-			return
-		}
-		if v != nil {
-			n++
-		}
-	}
-	if n == 0 {
-		httpapi.WriteError(w, http.StatusBadRequest,
-			"set at least one limit (bucket.requests, bucket.tokens, client.tokens); DELETE takes the model away")
-		return
-	}
+	ml := store.ModelLimits{Model: r.PathValue("model"), BucketTokens: req.BucketTokens, ClientTokens: req.ClientTokens}
 	err := h.Store.PutClientLimits(r.Context(), r.PathValue("client"), ml)
 	switch {
 	case errors.Is(err, store.ErrUnknownClient):
@@ -228,109 +220,13 @@ func (h *Handler) putLimits(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func field(a *store.Amounts, f func(*store.Amounts) *int64) *int64 {
-	if a == nil {
-		return nil
-	}
-	return f(a)
-}
-
 func (h *Handler) deleteLimits(w http.ResponseWriter, r *http.Request) {
 	err := h.Store.DeleteClientLimits(r.Context(), r.PathValue("client"), r.PathValue("model"))
 	respond(w, "delete limits", http.StatusNoContent, nil, err)
 }
 
-// --- API keys -----------------------------------------------------------------
-
-type keyRequest struct {
-	apikeys.CreateRequest
-	// The user (sub) the key is for: it counts against their bucket. Empty: a key of
-	// the client application itself, counted against its "client" bucket.
-	Subject string `json:"subject"`
-}
-
-// listKeys lists every key of the client application. ?subject=<sub> keeps one
-// user's keys, ?type=client only the client application's own keys.
-func (h *Handler) listKeys(w http.ResponseWriter, r *http.Request) {
-	client := r.PathValue("client")
-	q := r.URL.Query()
-	f := store.KeyFilter{Subject: q.Get("subject")}
-	switch q.Get("type") {
-	case "":
-	case "client":
-		f.ClientOnly = true
-	default:
-		httpapi.WriteError(w, http.StatusBadRequest, "type must be client, or left out")
-		return
-	}
-	if _, err := h.Store.ClientApp(r.Context(), client); err != nil {
-		respond(w, "list keys", 0, nil, err)
-		return
-	}
-	keys, err := h.Store.ClientAPIKeys(r.Context(), client, f)
-	respond(w, "list keys", http.StatusOK, map[string]any{"data": keys}, err)
-}
-
-func (h *Handler) createKey(w http.ResponseWriter, r *http.Request) {
-	client := r.PathValue("client")
-	var req keyRequest
-	if !httpapi.Decode(w, r, &req, true) {
-		return
-	}
-	expiresAt, err := req.Validate()
-	if err != nil {
-		httpapi.WriteError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	req.Subject = strings.TrimSpace(req.Subject)
-	if len(req.Subject) > 200 {
-		httpapi.WriteError(w, http.StatusBadRequest, "subject is at most 200 characters")
-		return
-	}
-
-	var bucket string
-	if req.Subject != "" {
-		var p store.Principal
-		p, err = h.Store.ResolveOAuth(r.Context(), client, req.Subject, h.AutoCreateBuckets)
-		bucket = p.BucketID
-	} else {
-		if _, err = h.Store.ClientApp(r.Context(), client); err == nil {
-			bucket, err = h.Store.ClientBucket(r.Context(), client)
-		}
-	}
-	switch {
-	case errors.Is(err, store.ErrUnknownClient), errors.Is(err, store.ErrNotFound):
-		httpapi.WriteError(w, http.StatusNotFound, "no such client application")
-		return
-	case errors.Is(err, store.ErrNoBucket):
-		httpapi.WriteError(w, http.StatusConflict, "this user has no bucket; add them to one (bucket_members) first")
-		return
-	case err != nil:
-		respond(w, "create key", 0, nil, err)
-		return
-	}
-	apikeys.Create(w, r, h.Store, store.NewAPIKey{
-		BucketID:  bucket,
-		Subject:   req.Subject,
-		CreatedBy: r.Header.Get(authz.HeaderSubject),
-		Name:      req.Name,
-		ExpiresAt: expiresAt,
-	})
-}
-
-func (h *Handler) revokeKey(w http.ResponseWriter, r *http.Request) {
-	err := h.Store.RevokeClientAPIKey(r.Context(), r.PathValue("client"), r.PathValue("id"))
-	if errors.Is(err, store.ErrNotFound) {
-		httpapi.WriteError(w, http.StatusNotFound, "no active key with this id")
-		return
-	}
-	respond(w, "revoke key", http.StatusNoContent, nil, err)
-}
-
 // --- helpers ------------------------------------------------------------------
 
-// respond writes v with status, 404 for store.ErrNotFound, or 500 for other errors.
-// A nil v writes no body.
 func respond(w http.ResponseWriter, what string, status int, v any, err error) {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
@@ -363,7 +259,7 @@ func validID(w http.ResponseWriter, what, id string) bool {
 	return ok
 }
 
-// validAmount: limits are uint32 in the rate limit API.
+// validAmount: token budgets are uint32 in the rate limit API.
 func validAmount(w http.ResponseWriter, name string, v *int64) bool {
 	if v != nil && (*v < 0 || *v > math.MaxUint32) {
 		httpapi.WriteError(w, http.StatusBadRequest, name+" must be between 0 and 4294967295")

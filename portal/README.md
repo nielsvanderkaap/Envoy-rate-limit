@@ -4,7 +4,7 @@ A single-page app (React, TypeScript, Vite) for the gateway's management API, se
 
 | Who | Role | Can |
 |---|---|---|
-| User | `Gateway.User` | Create, list and revoke their **own** API keys (`/v1/api-keys`). |
+| User | `Gateway.User` | Create, list and revoke their **own** API keys (`/v1/admin/clients/<portal client>/api-keys`, where the admin API lets users manage their own keys). |
 | Administrator | `Gateway.Admin` | Manage models, client applications and their limits, and every user's and client application's API keys (`/v1/admin/...`). |
 
 Someone with both roles sees both. The portal only hides what a user can't use: Envoy and llm-access check every request, as they do for any other client.
@@ -14,7 +14,7 @@ browser ──► nginx (portal container, :8080)
              /                  index.html, /assets/*   the app
              /config.json       runtime settings from PORTAL_* variables
              /v1/me             ┐
-             /v1/api-keys       ├─► Envoy ─► llm-access     same origin: no CORS
+                                ├─► Envoy ─► llm-access     same origin: no CORS
              /v1/admin/         ┘
              any other /v1/     404: the LLM API isn't reachable through the portal
 browser ──► identity provider: sign-in (redirect), discovery and token endpoint (fetch)
@@ -74,7 +74,7 @@ For development with hot reload, against the same stack:
 ```sh
 cd portal
 npm ci
-npm run dev        # http://localhost:5173, proxies /v1/me, /v1/api-keys and /v1/admin/ to Envoy
+npm run dev        # http://localhost:5173, proxies /v1/me and /v1/admin/ to Envoy
 ```
 
 `npm run build` type-checks and builds to `dist/`. The dev server has no CSP (Vite injects inline scripts); test the headers in the container.

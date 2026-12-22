@@ -119,9 +119,6 @@ type foundryModelType = {
 
 // llm-access ------------------------------------------------------------------
 
-@description('Users without a bucket mapping get a personal bucket on first use (ACCESS_AUTH_AUTO_CREATE_BUCKETS).')
-param autoCreateBuckets bool = true
-
 @description('How long identities, API keys and limits are cached (ACCESS_CACHE_TTL).')
 param cacheTtl string = '30s'
 
@@ -573,7 +570,6 @@ module llmAccessApp 'br/public:avm/res/app/container-app:0.23.1' = if (deployApp
               { name: 'ACCESS_DATABASE_ENTRA_AUTH', value: 'true' }
               // Entra v2.0 tokens carry the client in azp (v1.0: appid).
               { name: 'ACCESS_AUTH_CLIENT_ID_CLAIMS', value: 'azp,appid' }
-              { name: 'ACCESS_AUTH_AUTO_CREATE_BUCKETS', value: autoCreateBuckets ? 'true' : 'false' }
               { name: 'ACCESS_CACHE_TTL', value: cacheTtl }
             ]
           }
@@ -717,7 +713,7 @@ module envoyApp 'br/public:avm/res/app/container-app:0.23.1' = if (deployApps) {
 }
 
 // The portal (portal/): the React app in nginx, which also proxies the management
-// API (/v1/me, /v1/api-keys, /v1/admin/) to Envoy's public HTTPS endpoint, with
+// API (/v1/me, /v1/admin/) to Envoy's public HTTPS endpoint, with
 // certificate verification. Public HTTPS ingress. It holds no secrets: users sign in
 // with Entra ID as a public client, and the system-assigned identity only pulls the
 // image. Settings: portal/nginx/16-portal-config.envsh.

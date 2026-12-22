@@ -33,12 +33,16 @@ tests {
   });
   
   test("same bucket as the user, key not passed on", function () {
-    expect(res.headers["x-backend-saw-bucket"]).to.equal("00000000-0000-0000-0000-00000000a001");
+    // The bucket id llm-access derives for a user (store.BucketID).
+    const CryptoJS = require("crypto-js");
+    const client = bru.getEnvVar("clientId"), user = bru.getEnvVar("user");
+    const bucket = CryptoJS.SHA256("user:" + client.length + ":" + client + ":" + user).toString().slice(0, 32);
+    expect(res.headers["x-backend-saw-bucket"]).to.equal(bucket);
     expect(res.headers["x-backend-saw-authorization"]).to.equal("false");
   });
 }
 
 docs {
   API keys are only accepted as `Authorization: Bearer GW_...`. The call counts against
-  the bucket of the user who created the key, and is logged with `api_key.id`.
+  the bucket of the user the key belongs to (the same as their OAuth2 calls), and is logged with `api_key.id`.
 }

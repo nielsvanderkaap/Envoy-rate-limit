@@ -3,13 +3,12 @@
 // parsed the model from the request body (json_to_metadata) or set it on the route;
 // this service maps the caller to a bucket, checks the model is registered and
 // enabled for its client application, and hands Envoy the limits to enforce.
-// Counting is done by the rate limit server. It also authorizes the self-service
-// API key endpoints (user role), the admin API (admin role) and /v1/me (any valid
-// access token).
+// Counting is done by the rate limit server. It also authorizes the admin API
+// (admin role; users with the user role for their own API keys) and /v1/me (any
+// valid access token).
 package authz
 
 import (
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -19,6 +18,8 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -30,7 +31,6 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 
 	"example.com/llm-access/internal/cache"
-	"example.com/llm-access/internal/limits"
 	"example.com/llm-access/internal/store"
 )
 
@@ -48,7 +48,7 @@ const (
 	HeaderClientApp = "x-gw-client-app"
 	HeaderSubject   = "x-gw-subject"
 	HeaderMethod    = "x-gw-auth-method"
-	HeaderRoles     = "x-gw-roles" // comma-separated RoleAdmin / RoleUser; keys and admin routes only
+	HeaderRoles     = "x-gw-roles" // comma-separated RoleAdmin / RoleUser; admin and me routes only
 )
 
 const (
@@ -60,13 +60,12 @@ const (
 // API keys have no roles.
 const (
 	RoleAdmin = "admin" // the admin API
-	RoleUser  = "user"  // self-service API keys, on client applications that allow it
+	RoleUser  = "user"  // their own API keys in the admin API, on client applications that allow it
 )
 
 // Routes, from the ext_authz context extension "route" in envoy.yaml. Any other
 // value (or none) is an LLM route.
 const (
-	RouteKeys  = "keys"
 	RouteAdmin = "admin"
 	RouteMe    = "me"
 )
@@ -76,11 +75,10 @@ const (
 const APIKeyPrefix = "GW_"
 
 type Config struct {
-	ClientIDClaims    []string // first non-empty claim wins, e.g. client_id, azp
-	AutoCreateBuckets bool
-	RolesClaim        string // e.g. roles
-	AdminRole         string // role value of RoleAdmin, e.g. Gateway.Admin
-	UserRole          string // role value of RoleUser, e.g. Gateway.User
+	ClientIDClaims []string // first non-empty claim wins, e.g. client_id, azp
+	RolesClaim     string   // e.g. roles
+	AdminRole      string   // role value of RoleAdmin, e.g. Gateway.Admin
+	UserRole       string   // role value of RoleUser, e.g. Gateway.User
 }
 
 type Server struct {
@@ -120,7 +118,7 @@ func deny(status int, errType, format string, args ...any) *denial {
 type allowed struct {
 	p      store.Principal
 	method string
-	roles  []string       // passed on to the keys and admin endpoints
+	roles  []string       // passed on to the admin and me endpoints
 	meta   map[string]any // extra dynamic metadata: model and limits
 }
 
@@ -133,9 +131,7 @@ func (s *Server) Check(ctx context.Context, req *authv3.CheckRequest) (*authv3.C
 	var err error
 	switch ext["route"] {
 	case RouteAdmin:
-		a, err = s.checkAdmin(md)
-	case RouteKeys:
-		a, err = s.checkKeys(ctx, md)
+		a, err = s.checkAdmin(ctx, md, attrs.GetRequest().GetHttp().GetPath())
 	case RouteMe:
 		a, err = s.checkMe(md)
 	default:
@@ -194,8 +190,10 @@ func (a allowed) response() (*authv3.CheckResponse, error) {
 }
 
 // checkAdmin: the admin API needs an OAuth2 token with the admin role. The token's
-// client application doesn't have to be registered.
-func (s *Server) checkAdmin(md map[string]*structpb.Struct) (allowed, error) {
+// client application doesn't have to be registered. Without the admin role, the
+// user role allows the API keys of the token's own client application, when it
+// allows self-service; llm-access limits those requests to the user's own keys.
+func (s *Server) checkAdmin(ctx context.Context, md map[string]*structpb.Struct, path string) (allowed, error) {
 	id, ok := s.jwtIdentity(md)
 	if !ok {
 		return allowed{}, deny(401, "authentication_error", "the admin API requires an OAuth2 access token")
@@ -203,14 +201,61 @@ func (s *Server) checkAdmin(md map[string]*structpb.Struct) (allowed, error) {
 	if id.sub == "" {
 		return allowed{}, deny(401, "authentication_error", "the access token has no sub claim")
 	}
-	if !slices.Contains(id.roles, RoleAdmin) {
-		return allowed{}, deny(403, "permission_error", "the admin API requires the %s role", s.cfg.AdminRole)
-	}
-	return allowed{
+	a := allowed{
 		p:      store.Principal{ClientAppID: id.clientID, Subject: id.sub},
 		method: MethodOAuth2,
 		roles:  id.roles,
-	}, nil
+	}
+	if slices.Contains(id.roles, RoleAdmin) {
+		return a, nil
+	}
+	client, keys := keysPathClient(path)
+	if !keys || !slices.Contains(id.roles, RoleUser) {
+		return allowed{}, deny(403, "permission_error", "the admin API requires the %s role", s.cfg.AdminRole)
+	}
+	if id.clientID == "" {
+		return allowed{}, deny(401, "authentication_error", "the access token has no client id claim")
+	}
+	if client != id.clientID {
+		return allowed{}, deny(403, "permission_error", "users can only manage the API keys of their own client application (%q)", id.clientID)
+	}
+	app, err := s.store.ClientApp(ctx, id.clientID)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return allowed{}, deny(403, "permission_error", "client application %q is not registered", id.clientID)
+	case err != nil:
+		return allowed{}, err
+	case !app.SelfService:
+		return allowed{}, deny(403, "permission_error", "client application %q does not allow self-service API key management", id.clientID)
+	}
+	return a, nil
+}
+
+// keysPath is the API keys of a client application in the admin API: the list
+// (GET, POST) and one key (DELETE).
+var keysPath = regexp.MustCompile(`^/v1/admin/clients/([^/]+)/api-keys(?:/([^/]+))?$`)
+
+// keysPathClient returns the client application of an API key path, unescaped as
+// llm-access's router does. Anything else, including "." and ".." segments, isn't
+// an API key path.
+func keysPathClient(path string) (string, bool) {
+	path, _, _ = strings.Cut(path, "?")
+	m := keysPath.FindStringSubmatch(path)
+	if m == nil {
+		return "", false
+	}
+	var segs [2]string
+	for i, raw := range m[1:] {
+		seg, err := url.PathUnescape(raw)
+		if err != nil || seg == "." || seg == ".." || strings.Contains(seg, "/") {
+			return "", false
+		}
+		segs[i] = seg
+	}
+	if segs[0] == "" {
+		return "", false
+	}
+	return segs[0], true
 }
 
 // checkMe: /v1/me tells a signed-in user who they are to the gateway (subject, client
@@ -229,35 +274,6 @@ func (s *Server) checkMe(md map[string]*structpb.Struct) (allowed, error) {
 		method: MethodOAuth2,
 		roles:  id.roles,
 	}, nil
-}
-
-// checkKeys: self-service API keys need an OAuth2 token with the user role, of a
-// client application that allows self-service.
-func (s *Server) checkKeys(ctx context.Context, md map[string]*structpb.Struct) (allowed, error) {
-	id, ok := s.jwtIdentity(md)
-	if !ok {
-		return allowed{}, deny(401, "authentication_error", "managing API keys requires an OAuth2 access token")
-	}
-	if id.sub == "" || id.clientID == "" {
-		return allowed{}, deny(401, "authentication_error", "the access token has no sub or client id claim")
-	}
-	if !slices.Contains(id.roles, RoleUser) {
-		return allowed{}, deny(403, "permission_error", "managing API keys requires the %s role", s.cfg.UserRole)
-	}
-	app, err := s.store.ClientApp(ctx, id.clientID)
-	switch {
-	case errors.Is(err, store.ErrNotFound):
-		return allowed{}, deny(403, "permission_error", "client application %q is not registered", id.clientID)
-	case err != nil:
-		return allowed{}, err
-	case !app.SelfService:
-		return allowed{}, deny(403, "permission_error", "client application %q does not allow self-service API key management", id.clientID)
-	}
-	p, err := s.resolveOAuth(ctx, id)
-	if err != nil {
-		return allowed{}, err
-	}
-	return allowed{p: p, method: MethodOAuth2, roles: id.roles}, nil
 }
 
 // checkLLM: an LLM call with an OAuth2 token or an API key.
@@ -289,14 +305,15 @@ func (s *Server) checkLLM(ctx context.Context, ext map[string]string, md map[str
 		return allowed{}, deny(403, "permission_error", "model %q is not enabled for client application %q", model, p.ClientAppID)
 	}
 
-	meta := map[string]any{
-		// The descriptor values of the counters: the row sets the limits came from
-		// (the model itself or "*"), and the model for the global limit.
-		"model":           cmp.Or(ma.BucketModel, model),
-		"requested_model": model,
+	// The descriptor values of the counters: the rows the budgets came from (the
+	// model itself or "*", so a "*" budget is one counter for every model it covers),
+	// and the model for the global budget.
+	meta := map[string]any{"model": model, "requested_model": model}
+	if ma.Bucket != nil {
+		meta["model"] = ma.Bucket.Model
 	}
-	if ma.ClientModel != "" {
-		meta["client_model"] = ma.ClientModel
+	if ma.Client != nil {
+		meta["client_model"] = ma.Client.Model
 	}
 	meta["rl_slot"], meta["rl_limit"] = rateLimitMetadata(ma)
 	return allowed{p: p, method: method, meta: meta}, nil
@@ -349,13 +366,11 @@ func (s *Server) roles(v *structpb.Value) []string {
 
 func (s *Server) resolveOAuth(ctx context.Context, id identity) (store.Principal, error) {
 	p, err := s.principals.Get(ctx, "oauth\x00"+id.clientID+"\x00"+id.sub, func(ctx context.Context) (store.Principal, error) {
-		return s.store.ResolveOAuth(ctx, id.clientID, id.sub, s.cfg.AutoCreateBuckets)
+		return s.store.ResolveOAuth(ctx, id.clientID, id.sub)
 	})
 	switch {
 	case errors.Is(err, store.ErrUnknownClient):
 		return p, deny(403, "permission_error", "client application %q is not registered", id.clientID)
-	case errors.Is(err, store.ErrNoBucket):
-		return p, deny(403, "permission_error", "no bucket is configured for this user")
 	}
 	return p, err
 }
@@ -420,32 +435,36 @@ func (s *Server) denied(err error) *authv3.CheckResponse {
 	}
 }
 
-// rateLimitMetadata turns the configured limits into what Envoy's rate limit rules read.
-// All limits are monthly, so Envoy has one slot per scope and kind:
+// rateLimitMetadata turns the token budgets into what Envoy's rate limit rules read,
+// one slot per budget:
 //
-//	requests_month, tokens_month   per bucket          (descriptor: bucket, model)
-//	client_tokens_month            per client app      (descriptor: client_app, client_model)
-//	global_tokens_month            per model, globally (descriptor: requested_model)
+//	tokens_month          per bucket          (descriptor: bucket, model)
+//	client_tokens_month   per client app      (descriptor: client_app, client_model)
+//	global_tokens_month   per model, globally (descriptor: requested_model)
 //
 //	rl_slot.<slot>  = "<slot>"                                   descriptor value; a slot
-//	                                                             without a limit is skipped
+//	                                                             without a budget is skipped
 //	rl_limit.<slot> = {requests_per_unit: N, unit: "MONTH"}      limit override sent to the
-//	                                                             rate limit server
+//	                                                             rate limit server (N tokens:
+//	                                                             each token is one hit)
 func rateLimitMetadata(ma store.ModelAccess) (slots, overrides map[string]any) {
 	slots, overrides = map[string]any{}, map[string]any{}
-	add := func(prefix string, ls []limits.Limit) {
-		for _, l := range ls {
-			slot := prefix + l.Kind.String() + "_month"
-			slots[slot] = slot
-			overrides[slot] = map[string]any{
-				"requests_per_unit": float64(min(l.Amount, math.MaxUint32)),
-				"unit":              "MONTH",
-			}
+	add := func(slot string, tokens uint64) {
+		slots[slot] = slot
+		overrides[slot] = map[string]any{
+			"requests_per_unit": float64(min(tokens, math.MaxUint32)),
+			"unit":              "MONTH",
 		}
 	}
-	add("", ma.Bucket)
-	add("client_", ma.Client)
-	add("global_", ma.Global)
+	if ma.Bucket != nil {
+		add("tokens_month", ma.Bucket.Tokens)
+	}
+	if ma.Client != nil {
+		add("client_tokens_month", ma.Client.Tokens)
+	}
+	if ma.Global != nil {
+		add("global_tokens_month", *ma.Global)
+	}
 	return slots, overrides
 }
 

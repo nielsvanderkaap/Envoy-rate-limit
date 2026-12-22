@@ -8,7 +8,7 @@ import { useLoad } from '../hooks'
 /** The signed-in user's own API keys (self-service). */
 export function MyKeys() {
   const { api, me } = useSession()
-  const keys = useLoad(() => api.myKeys(), [api])
+  const keys = useLoad(() => api.myKeys(me), [api, me.client_app, me.subject])
   const [creating, setCreating] = useState(false)
   const [created, setCreated] = useState<CreatedKey | null>(null)
   const [revoking, setRevoking] = useState<APIKey | null>(null)
@@ -37,7 +37,7 @@ export function MyKeys() {
         <CreateKeyDialog
           onClose={() => setCreating(false)}
           onCreate={async (k) => {
-            setCreated(await api.createMyKey(k))
+            setCreated(await api.createMyKey(me, k))
             keys.reload()
           }}
         />
@@ -48,7 +48,7 @@ export function MyKeys() {
           apiKey={revoking}
           onClose={() => setRevoking(null)}
           onRevoke={async (k) => {
-            await api.revokeMyKey(k.id)
+            await api.revokeMyKey(me, k.id)
             keys.reload()
           }}
         />

@@ -47,9 +47,6 @@ server {
     location = /v1/me {
         include /etc/nginx/portal/api-proxy.conf;
     }
-    location ^~ /v1/api-keys {
-        include /etc/nginx/portal/api-proxy.conf;
-    }
     location ^~ /v1/admin/ {
         include /etc/nginx/portal/api-proxy.conf;
     }

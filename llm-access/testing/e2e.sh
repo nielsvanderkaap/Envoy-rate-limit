@@ -41,6 +41,12 @@ req() {
 has() { # want(yes|no) needle desc: does BODY contain needle?
   case "$BODY" in *"$2"*) check "$1" yes "$3";; *) check "$1" no "$3";; esac
 }
+# The bucket id llm-access derives (store.BucketID): the first 128 bits of a SHA-256.
+bucket_id() { # client [subject]
+  if [ -n "${2:-}" ]; then printf 'user:%d:%s:%s' "${#1}" "$1" "$2"; else printf 'client:%d:%s' "${#1}" "$1"; fi |
+    sha256sum | cut -c1-32
+}
+ALICE_BUCKET=$(bucket_id chat-app alice)
 field() { printf '%s' "$BODY" | sed -E "s/.*\"$1\":\"([^\"]+)\".*/\1/"; }
 
 ALICE=$(token chat-app alice '&roles=Gateway.User')   # the user role: self-service API keys
@@ -67,33 +73,39 @@ check 400 "$code" "request without a model"
 echo "== OAuth2 call; credentials stripped before the backend"
 chat 200 "alice via OAuth2, 300 tokens"   gpt-4o 300 -H "authorization: Bearer $ALICE"
 check false "$(hdr x-backend-saw-authorization)" "backend received no Authorization header"
-check 00000000-0000-0000-0000-00000000a001 "$(hdr x-backend-saw-bucket)" "alice mapped to the team-a bucket"
+check "$ALICE_BUCKET" "$(hdr x-backend-saw-bucket)" "alice's bucket is derived from (chat-app, alice)"
 
-echo "== API keys"
-resp=$(curl -s -w '\n%{http_code}' -X POST "$GW/v1/api-keys" -H "authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"name":"laptop","expires_in_days":30}')
+echo "== API keys (users manage their own in the admin API)"
+KEYS=/v1/admin/clients/chat-app/api-keys
+resp=$(curl -s -w '\n%{http_code}' -X POST "$GW$KEYS" -H "authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"name":"laptop","expires_in_days":30}')
 check 201 "$(printf '%s' "$resp" | tail -1)" "alice creates an API key"
 KEY=$(printf '%s' "$resp" | head -1 | sed -E 's/.*"key":"([^"]+)".*/\1/')
 KEY_ID=$(printf '%s' "$resp" | head -1 | sed -E 's/.*"id":"([^"]+)".*/\1/')
 case "$KEY" in GW_*) check yes yes "key starts with GW_";; *) check yes "no ($KEY)" "key starts with GW_";; esac
-code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$GW/v1/api-keys" -H "authorization: Bearer $KEY" -d '{"name":"x"}')
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$GW$KEYS" -H "authorization: Bearer $KEY" -d '{"name":"x"}')
 check 401 "$code" "an API key cannot create API keys"
-code=$(curl -s -o /dev/null -w '%{http_code}' "$GW/v1/api-keys" -H "x-gw-subject: alice" -H "x-gw-bucket: 00000000-0000-0000-0000-00000000a001" -H "x-gw-auth-method: oauth2")
+code=$(curl -s -o /dev/null -w '%{http_code}' "$GW$KEYS" -H "x-gw-subject: alice" -H "x-gw-roles: admin" -H "x-gw-client-app: chat-app" -H "x-gw-bucket: $ALICE_BUCKET" -H "x-gw-auth-method: oauth2")
 check 401 "$code" "forged x-gw-* headers without a token"
 
-echo "== Shared token budget: team-a has 1000 tokens/month on gpt-4o"
+echo "== One budget per user: 1000 tokens/month on gpt-4o, for OAuth2 and API keys together"
 chat 200 "API key as Bearer, 300 tokens"  gpt-4o 300 -H "authorization: Bearer $KEY"
+check "$ALICE_BUCKET" "$(hdr x-backend-saw-bucket)" "alice's key counts against her bucket"
 check false "$(hdr x-backend-saw-authorization)" "backend received no API key"
 chat 401 "API key in x-api-key is refused"  gpt-4o 300 -H "x-api-key: $KEY"
 chat 401 "API key with lowercase gw_ prefix" gpt-4o 300 -H "authorization: Bearer gw_${KEY#GW_}"
 chat 200 "API key, lowercase bearer, 300"  gpt-4o 300 -H "authorization: bearer $KEY"
-chat 200 "bob (same bucket) via OAuth2"   gpt-4o 300 -H "authorization: Bearer $BOB"
+chat 200 "alice via OAuth2 again, 300"     gpt-4o 300 -H "authorization: Bearer $ALICE"
 chat 429 "bucket over its token budget"   gpt-4o 300 -H "authorization: Bearer $ALICE"
 chat 429 "...also for the API key"        gpt-4o 1   -H "authorization: Bearer $KEY"
+chat 200 "bob has his own bucket and budget" gpt-4o 300 -H "authorization: Bearer $BOB"
+bob_bucket=$(hdr x-backend-saw-bucket)
+check yes "$([ -n "$bob_bucket" ] && [ "$bob_bucket" != "$ALICE_BUCKET" ] && echo yes || echo "no ($bob_bucket)")" "bob is not in alice's bucket"
 chat 200 "other model uses the '*' limits" gpt-4.1 10 -H "authorization: Bearer $ALICE"
 
-echo "== Request limit: carol gets a personal bucket, 5 requests/month on gpt-4o"
-for i in 1 2 3 4 5; do chat 200 "carol call $i" gpt-4o 1 -H "authorization: Bearer $CAROL"; done
-chat 429 "carol call 6"                   gpt-4o 1 -H "authorization: Bearer $CAROL"
+echo "== Token budgets only: carol has her own bucket, 1000 tokens/month on gpt-4o"
+for i in 1 2 3 4 5 6 7 8; do chat 200 "carol call $i" gpt-4o 1 -H "authorization: Bearer $CAROL"; done
+chat 200 "carol, 1000 tokens"             gpt-4o 1000 -H "authorization: Bearer $CAROL"
+chat 429 "carol over her token budget"    gpt-4o 1 -H "authorization: Bearer $CAROL"
 # The window is the calendar month: the reset is the 1st of next month, 00:00 UTC.
 reset=$(hdr x-ratelimit-reset)
 want=$(( $(date -u -d "$(date -u +%Y-%m-01) +1 month" +%s) - $(date -u +%s) ))
@@ -101,21 +113,37 @@ diff=$(( ${reset:-0} - want )); diff=${diff#-}
 check yes "$([ "$diff" -le 5 ] && echo yes || echo "no (reset=$reset, expected ~$want)")" "limit resets at the start of next month"
 
 echo "== List and revoke"
-list=$(curl -s "$GW/v1/api-keys" -H "authorization: Bearer $ALICE")
+list=$(curl -s "$GW$KEYS" -H "authorization: Bearer $ALICE")
 case "$list" in *"$KEY_ID"*) check yes yes "alice lists her key";; *) check yes no "alice lists her key";; esac
 case "$list" in *"$KEY"*) check no yes "list does not reveal the key";; *) check no no "list does not reveal the key";; esac
-code=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$GW/v1/api-keys/$KEY_ID" -H "authorization: Bearer $BOB")
+code=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$GW$KEYS/$KEY_ID" -H "authorization: Bearer $BOB")
 check 404 "$code" "bob cannot revoke alice's key"
-code=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$GW/v1/api-keys/$KEY_ID" -H "authorization: Bearer $ALICE")
+code=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$GW$KEYS/$KEY_ID" -H "authorization: Bearer $ALICE")
 check 204 "$code" "alice revokes her key"
 sleep 2.5   # CACHE_TTL in the test stack
 chat 401 "revoked key is rejected"        gpt-4.1 1 -H "authorization: Bearer $KEY"
 
-echo "== Self-service needs the user role and a client that allows it"
-req POST /v1/api-keys "$CAROL" '{"name":"x"}'
+echo "== Users: only their own keys, in their own client application"
+req POST $KEYS "$CAROL" '{"name":"x"}'
 check 403 "$CODE" "carol has no user role"
-req POST /v1/api-keys "$(token batch-app svc-1 '&roles=Gateway.User')" '{"name":"x"}'
+req POST /v1/admin/clients/batch-app/api-keys "$(token batch-app svc-1 '&roles=Gateway.User')" '{"name":"x"}'
 check 403 "$CODE" "batch-app does not allow self-service"
+req GET /v1/admin/clients/batch-app/api-keys "$ALICE"
+check 403 "$CODE" "alice can't see another client application's keys"
+req GET /v1/admin/clients/chat-app "$ALICE"
+check 403 "$CODE" "...nor the client application itself"
+req GET /v1/admin/models "$ALICE"
+check 403 "$CODE" "...nor the rest of the admin API"
+req GET "$KEYS?subject=bob" "$ALICE"
+check 403 "$CODE" "alice can't list bob's keys"
+req GET "$KEYS?type=client" "$ALICE"
+check 403 "$CODE" "...nor the client application's"
+req POST $KEYS "$ALICE" '{"name":"x","subject":"bob"}'
+check 403 "$CODE" "alice can't create a key for bob"
+req POST $KEYS "$ALICE" '{"name":"x","subject":"alice","extra":1}'
+check 400 "$CODE" "unknown fields are refused"
+req GET "$KEYS?subject=alice" "$ALICE"
+check 200 "$CODE" "alice may name herself as the subject"
 
 echo "== Admin API: access"
 req GET /v1/admin/models ""
@@ -149,23 +177,44 @@ req GET /v1/admin/models/prov/model-a "$ADMIN"
 check 404 "$CODE" "it is gone"
 
 echo "== Admin API: client limits"
-req PUT /v1/admin/clients/chat-app/limits/gpt-client "$ADMIN" '{"bucket":{"tokens":100000},"client":{"tokens":500}}'
+req PUT /v1/admin/clients/chat-app/limits/gpt-client "$ADMIN" '{"bucket_tokens":100000,"client_tokens":500}'
 check 200 "$CODE" "chat-app on gpt-client: 500 tokens/month for the whole client"
-req PUT /v1/admin/clients/batch-app/limits/gpt-client "$ADMIN" '{"bucket":{"tokens":100000}}'
+req PUT /v1/admin/clients/batch-app/limits/gpt-client "$ADMIN" '{"bucket_tokens":100000}'
 check 200 "$CODE" "batch-app on gpt-client"
-req PUT /v1/admin/clients/batch-app/limits/gpt-global "$ADMIN" '{"bucket":{"tokens":100000}}'
+req PUT /v1/admin/clients/batch-app/limits/gpt-global "$ADMIN" '{"bucket_tokens":100000}'
 check 200 "$CODE" "batch-app on gpt-global"
-req PUT /v1/admin/clients/batch-app/limits/gpt-nope "$ADMIN" '{"bucket":{"tokens":1}}'
+req PUT /v1/admin/clients/batch-app/limits/gpt-nope "$ADMIN" '{"bucket_tokens":1}'
 check 400 "$CODE" "limits for an unregistered model"
-req PUT /v1/admin/clients/batch-app/limits/gpt-client "$ADMIN" '{"client":{"requests":1}}'
-check 400 "$CODE" "client-level request limit"
+req PUT /v1/admin/clients/batch-app/limits/gpt-client "$ADMIN" '{"bucket_tokens":1,"other":1}'
+check 400 "$CODE" "an unknown field is refused"
+req PUT /v1/admin/clients/batch-app/limits/gpt-client "$ADMIN" '{"client_tokens":4294967296}'
+check 400 "$CODE" "budget over uint32"
 req PUT /v1/admin/clients/batch-app/limits/gpt-client "$ADMIN" '{}'
 check 400 "$CODE" "no limits at all"
-req PUT /v1/admin/clients/nope/limits/gpt-client "$ADMIN" '{"bucket":{"tokens":1}}'
+req PUT /v1/admin/clients/nope/limits/gpt-client "$ADMIN" '{"bucket_tokens":1}'
 check 404 "$CODE" "unknown client"
 req GET /v1/admin/clients/chat-app "$ADMIN"
 check 200 "$CODE" "get chat-app"
-has yes '{"model":"gpt-client","bucket":{"tokens":100000},"client":{"tokens":500}}' "chat-app shows its gpt-client limits"
+has yes '{"model":"gpt-client","bucket_tokens":100000,"client_tokens":500}' "chat-app shows its gpt-client limits"
+has yes '{"model":"*","bucket_tokens":1000000}' "chat-app shows its '*' limits (a null model)"
+req PUT '/v1/admin/clients/batch-app/limits/*' "$ADMIN" '{"bucket_tokens":7}'
+check 200 "$CODE" "batch-app gets '*' limits"
+req PUT '/v1/admin/clients/batch-app/limits/*' "$ADMIN" '{"bucket_tokens":8,"client_tokens":9}'
+check 200 "$CODE" "...replaced"
+req GET /v1/admin/clients/batch-app "$ADMIN"
+has yes '{"model":"*","bucket_tokens":8,"client_tokens":9}' "batch-app shows the replaced '*' limits once"
+has no '"bucket_tokens":7' "...not the old ones"
+req DELETE '/v1/admin/clients/batch-app/limits/*' "$ADMIN"
+check 204 "$CODE" "take the '*' limits away from batch-app"
+req DELETE '/v1/admin/clients/batch-app/limits/*' "$ADMIN"
+check 404 "$CODE" "...only once"
+req PUT /v1/admin/models/gpt-tmp "$ADMIN" '{}'
+req PUT /v1/admin/clients/batch-app/limits/gpt-tmp "$ADMIN" '{"bucket_tokens":1}'
+check 200 "$CODE" "batch-app on gpt-tmp"
+req DELETE /v1/admin/models/gpt-tmp "$ADMIN"
+check 204 "$CODE" "delete model gpt-tmp"
+req GET /v1/admin/clients/batch-app "$ADMIN"
+has no '"model":"gpt-tmp"' "...its limits are gone with it"
 
 echo "== Global token limit: gpt-global has 500 tokens/month for all clients"
 chat 200 "chat-app (dave) 300 tokens"      gpt-global 300 -H "authorization: Bearer $(token chat-app dave)"
@@ -199,15 +248,20 @@ chat 200 "hank's key"                      gpt-4.1 1 -H "authorization: Bearer $
 key_bucket=$(hdr x-backend-saw-bucket)
 chat 200 "hank via OAuth2"                 gpt-4.1 1 -H "authorization: Bearer $(token chat-app hank)"
 check "$key_bucket" "$(hdr x-backend-saw-bucket)" "the key counts against hank's own bucket"
-req GET /v1/api-keys "$(token chat-app hank '&roles=Gateway.User')"
+req GET $KEYS "$(token chat-app hank '&roles=Gateway.User')"
 has yes "$HANK_KEY_ID" "hank lists the key the admin made for him"
+req GET $KEYS "$ALICE"
+has no "$HANK_KEY_ID" "alice doesn't see hank's key"
 req POST /v1/admin/clients/chat-app/api-keys "$ADMIN" '{"name":"chat-app backend"}'
 check 201 "$CODE" "admin creates a key for the client application"
 CLIENT_KEY=$(field key); CLIENT_KEY_ID=$(field id)
 chat 200 "the client's key"                gpt-4.1 1 -H "authorization: Bearer $CLIENT_KEY"
 check false "$([ "$(hdr x-backend-saw-bucket)" = "$key_bucket" ] && echo true || echo false)" "...counts against another bucket"
+check "$(bucket_id chat-app)" "$(hdr x-backend-saw-bucket)" "...the client application's own"
 req GET "/v1/admin/clients/chat-app/api-keys?type=client" "$ADMIN"
 has yes "$CLIENT_KEY_ID" "list the client's own keys"
+req DELETE "$KEYS/$CLIENT_KEY_ID" "$ALICE"
+check 404 "$CODE" "alice can't revoke the client's key"
 has no "$HANK_KEY_ID" "...without the users' keys"
 req GET "/v1/admin/clients/chat-app/api-keys?subject=hank" "$ADMIN"
 has yes "$HANK_KEY_ID" "list hank's keys"
@@ -227,7 +281,7 @@ check 201 "$CODE" "create a client application"
 has yes '"self_service":false' "self-service is off by default"
 req PUT /v1/admin/clients/chat-app "$ADMIN" '{"name":"Chat application","self_service":false}'
 check 200 "$CODE" "switch self-service off for chat-app"
-req POST /v1/api-keys "$ALICE" '{"name":"x"}'
+req POST $KEYS "$ALICE" '{"name":"x"}'
 check 403 "$CODE" "alice can no longer create keys"
 req PUT /v1/admin/clients/chat-app "$ADMIN" '{"name":"Chat application","self_service":true}'
 check 200 "$CODE" "switch it back on"
@@ -270,8 +324,10 @@ CODE=$(curl -s -o /dev/null -w '%{http_code}' $PORTAL/v1/me -H "authorization: B
 check 200 "$CODE" "/v1/me through the portal"
 CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST $PORTAL/v1/chat/completions -H "authorization: Bearer $ALICE" -d '{"model":"gpt-4.1"}')
 check 404 "$CODE" "the LLM API isn't proxied by the portal"
-CODE=$(curl -s -o /dev/null -w '%{http_code}' -H 'cookie: session=x' $PORTAL/v1/api-keys -H "authorization: Bearer $ALICE")
-check 200 "$CODE" "self-service keys through the portal"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -H 'cookie: session=x' $PORTAL$KEYS -H "authorization: Bearer $ALICE")
+check 200 "$CODE" "own keys through the portal"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' $PORTAL/v1/api-keys -H "authorization: Bearer $ALICE")
+check 404 "$CODE" "the old /v1/api-keys is gone"
 
 echo "== Portal sign-in at the fake IdP: authorization code + PKCE"
 V=$(head -c 32 /dev/urandom | openssl base64 -A | tr '+/' '-_' | tr -d '=')

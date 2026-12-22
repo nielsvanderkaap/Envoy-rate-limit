@@ -1,6 +1,6 @@
 # LLM gateway: authentication and rate limiting with Envoy
 
-Envoy sits in front of the LLM backends. Callers authenticate with an OAuth2 access token or an API key. Each caller maps to a **bucket**. Limits are configured in PostgreSQL at three levels: per **bucket**, per **client application** and per **model** globally. The stock Envoy rate limit server (`envoyproxy/ratelimit`, Redis-backed) does the counting, per calendar month. Requests are limited before they go upstream; tokens are charged from the usage in the last SSE event of each streamed response. Administrators manage models, client applications, limits and API keys through an [admin API](#admin-api); users manage their own API keys where the client application allows it. A [portal](#portal) (React, in an nginx container) puts both in a browser, with OpenID Connect sign-in.
+Envoy sits in front of the LLM backends. Callers authenticate with an OAuth2 access token or an API key. Each caller maps to a **bucket**. Monthly token budgets are configured in PostgreSQL at three levels: per **bucket**, per **client application** and per **model** globally. The stock Envoy rate limit server (`envoyproxy/ratelimit`, Redis-backed) does the counting, per calendar month. Each budget is checked before a request goes upstream, and charged with the usage in the last SSE event of each streamed response. Administrators manage models, client applications, limits and API keys through an [admin API](#admin-api); users manage their own API keys where the client application allows it. A [portal](#portal) (React, in an nginx container) puts both in a browser, with OpenID Connect sign-in.
 
 ```
 client ──► Envoy ─────────────────────────────────────────────► LLM backend (SSE)
@@ -25,13 +25,13 @@ client ──► Envoy ───────────────────
 | | |
 |---|---|
 | **Model** | A row in `models`, managed by administrators. Only registered, enabled models can be called. A model can have a **global** monthly token limit for all client applications together (`monthly_token_limit`). |
-| **Client application** | An OAuth2 client (`client_id` claim, or `azp`). Limits are configured per client application and model. `self_service` decides whether its users may manage their own API keys. |
-| **Bucket** | What usage is counted against. Belongs to one client application. `(client_id, sub)` maps to a bucket through `bucket_members`, so several users can share one. A user without a mapping gets a personal bucket on first use (`ACCESS_AUTH_AUTO_CREATE_BUCKETS=true`) or is refused (`false`). |
-| **API key** | Belongs to a user (counted against their bucket, so OAuth2 calls and API key calls share the same budget) or to a client application itself (counted against its bucket named `client`). Users create their own (self-service); administrators create them for anyone. Every key starts with `GW_` and is only accepted as `Authorization: Bearer GW_…`. Only the SHA-256 of the key is stored. |
-| **Model limits** | Rows in `model_limits` for `(client_app, model)`, at most `amount` per calendar month, in one of two scopes. **`bucket`**: `requests` and/or `tokens` for each bucket (a user's personal bucket, or a team's shared one). **`client`**: `tokens` for all buckets of the client application together. `model = '*'` covers every registered model without its own rows in that scope, as one shared budget. A model with no rows and no `'*'` rows (in either scope) is refused with 403. |
+| **Client application** | An OAuth2 client (`client_id` claim, or `azp`). Token budgets are configured per client application and model. `self_service` decides whether its users may manage their own API keys. |
+| **Bucket** | What usage is counted against: each user of a client application (`client_id`, `sub`), and the client application's own API keys. Users aren't stored or registered: every user of a registered client application has a bucket. Its id is derived, not stored: the first 128 bits of a SHA-256 of the client application and the subject (`store.BucketID`), so the rate limit counters, `x-gw-bucket` and the access log carry a short id instead of the subject. |
+| **API key** | Belongs to a user (counted against their bucket, so OAuth2 calls and API key calls share the same budget) or to a client application itself (counted against the client application's own bucket). Users create their own (self-service); administrators create them for anyone. Every key starts with `GW_` and is only accepted as `Authorization: Bearer GW_…`. Only the SHA-256 of the key is stored. |
+| **Model limits** | One row in `model_limits` per `(client_app, model)` with two monthly token budgets: **`bucket_tokens`** for each bucket (each user's, and the client application's own) and **`client_tokens`** for all buckets of the client application together. Either can be empty (no budget of that kind). A row without a model (`model` null; `*` in the admin API) covers every registered model without its own budget of that kind, as one shared budget. A model with neither its own row nor a `*` row is refused with 403. `model` references `models`, so deleting a model deletes its limits. |
 | **Roles** | From the access token's `roles` claim (Entra app roles). `Gateway.Admin` may use the admin API. `Gateway.User` may manage their own API keys, on client applications with `self_service`. API keys have no roles. |
 
-A request must pass every limit that applies: the bucket's, the client application's and the model's global limit.
+A request must pass every budget that applies: the bucket's, the client application's and the model's global budget.
 
 ## Authentication
 
@@ -42,7 +42,7 @@ A request must pass every limit that applies: the bucket's, the client applicati
 | `x-api-key: GW_…` | No token, so it's allowed through (`allow_missing`). | 401: API keys are only accepted in the Authorization header. |
 | nothing | Allowed through. | 401. |
 
-After authorization, Envoy removes `authorization` and `x-api-key` and sets `x-gw-bucket`, `x-gw-client-app`, `x-gw-subject`, `x-gw-auth-method` and, on the API key and admin endpoints, `x-gw-roles`, overwriting anything the client sent; one without a value is removed. Add the backend's own credentials on the route (see the comment in `envoy.yaml`). The Azure deployment adds a separate API key on each model's route.
+After authorization, Envoy removes `authorization` and `x-api-key` and sets `x-gw-bucket`, `x-gw-client-app`, `x-gw-subject`, `x-gw-auth-method` and, on the admin API and `/v1/me`, `x-gw-roles`, overwriting anything the client sent; one without a value is removed. Add the backend's own credentials on the route (see the comment in `envoy.yaml`). The Azure deployment adds a separate API key on each model's route.
 
 ## Roles
 
@@ -50,26 +50,14 @@ llm-access reads roles from the access token's `roles` claim (a list, or a space
 
 | Role value | Setting | Allows |
 |---|---|---|
-| `Gateway.Admin` | `ACCESS_AUTH_ADMIN_ROLE` | The [admin API](#admin-api): models, client applications, their limits, and the API keys of every user and client application. The token's client application doesn't have to be registered, so an admin tool needs no limits. |
-| `Gateway.User` | `ACCESS_AUTH_USER_ROLE` | [Self-service API keys](#self-service-api-keys): the caller's own keys, for the client application of the token, if that client application has `self_service = true`. |
+| `Gateway.Admin` | `ACCESS_AUTH_ADMIN_ROLE` | All of the [admin API](#admin-api): models, client applications, their limits, and the API keys of every user and client application. The token's client application doesn't have to be registered, so an admin tool needs no limits. |
+| `Gateway.User` | `ACCESS_AUTH_USER_ROLE` | Their own API keys in the admin API (`/v1/admin/clients/{client}/api-keys`, see *API keys* there): only for the client application of the token, if it has `self_service = true`, and only their own keys. |
 
-Neither role is needed to call models. Both endpoints, and `GET /v1/me`, need an OAuth2 token: an API key can't manage API keys or use the admin API. ext_authz checks the role and passes it to llm-access's HTTP endpoints in `x-gw-roles` (`admin`, `user`), which they check again.
-
-## Self-service API keys
-
-Needs an OAuth2 token with the `Gateway.User` role, of a client application with `self_service = true` (403 otherwise).
-
-```http
-POST   /v1/api-keys        {"name": "laptop", "expires_in_days": 90}   → 201, key shown once
-GET    /v1/api-keys                                                    → your keys in your bucket, including those an admin created for you
-DELETE /v1/api-keys/{id}                                               → 204
-```
-
-A revoked key stops working within `ACCESS_CACHE_TTL` (30 s by default).
+Neither role is needed to call models. The admin API and `GET /v1/me` need an OAuth2 token: an API key can't manage API keys or use the admin API. ext_authz checks the role and passes it to llm-access's HTTP endpoints in `x-gw-roles` (`admin`, `user`), which they check again.
 
 ## Admin API
 
-Needs an OAuth2 token with the `Gateway.Admin` role. Bodies are JSON; unknown fields are refused (400). `PUT` creates (201) or replaces (200). Changes reach ext_authz within `ACCESS_CACHE_TTL`. llm-access logs every change with the administrator's `sub` (`admin: PUT /v1/admin/models/gpt-4o -> 200 by <sub>`), and the access log has the request too.
+Needs an OAuth2 token with the `Gateway.Admin` role, except for users' own API keys (see *API keys* below). Bodies are JSON; unknown fields are refused (400). `PUT` creates (201) or replaces (200). Changes reach ext_authz within `ACCESS_CACHE_TTL`. llm-access logs every change with the caller's `sub` (`admin: PUT /v1/admin/models/gpt-4o -> 200 by <sub>`), and the access log has the request too.
 
 **Models.** The id is the model as ext_authz sees it: `model` from the request body, or `<provider>/<model>` on Azure.
 
@@ -88,18 +76,18 @@ DELETE /v1/admin/models/{model}     → 204; also removes every client applicati
 GET    /v1/admin/clients
 GET    /v1/admin/clients/{client}   → the client application and its limits
 PUT    /v1/admin/clients/{client}   {"name": "Chat application", "self_service": true}
-DELETE /v1/admin/clients/{client}   → 204; also removes its buckets, members, API keys and limits
+DELETE /v1/admin/clients/{client}   → 204; also removes its API keys and limits
 ```
 
 **Limits of a client application,** for one model or for `*` (every registered model without its own limits):
 
 ```http
 GET    /v1/admin/clients/{client}/limits
-PUT    /v1/admin/clients/{client}/limits/{model}   {"bucket": {"requests": 500, "tokens": 2000000}, "client": {"tokens": 50000000}}
+PUT    /v1/admin/clients/{client}/limits/{model}   {"bucket_tokens": 2000000, "client_tokens": 50000000}
 DELETE /v1/admin/clients/{client}/limits/{model}   → 204; takes the model away from the client (unless '*' covers it)
 ```
 
-`PUT` replaces all limits of that client application for that model; give at least one. `bucket` applies to each bucket: a user's personal bucket or a team's shared one. `client` is all buckets of the client application together, tokens only. The model must be registered first.
+`PUT` replaces the token budgets of that client application for that model, per calendar month; give at least one. `bucket_tokens` applies to each bucket: each user's, and the client application's own. `client_tokens` is all buckets of the client application together. The model must be registered first.
 
 **API keys** of a client application's users, and of the client application itself:
 
@@ -109,11 +97,25 @@ POST   /v1/admin/clients/{client}/api-keys    {"name": "ci", "expires_in_days": 
 DELETE /v1/admin/clients/{client}/api-keys/{id}                                                             → 204
 ```
 
-With `subject`, the key belongs to that user and counts against their bucket; a user without one gets a personal bucket, as on first sign-in (409 with `ACCESS_AUTH_AUTO_CREATE_BUCKETS=false`). The user sees it in their own `GET /v1/api-keys`. Without `subject`, the key belongs to the client application and counts against its bucket named `client`; the access log has no `user.sub` for it. `created_by` is the administrator's `sub`.
+With `subject`, the key belongs to that user and counts against their bucket. Without `subject`, the key belongs to the client application and counts against the client application's own bucket; the access log has no `user.sub` for it. `created_by` is the `sub` of whoever created it.
+
+**Users** (`Gateway.User` without `Gateway.Admin`) may use these three endpoints for their own keys, and nothing else in the admin API:
+- `{client}` must be the client application of their token (the `client_app` of `GET /v1/me`), and it must have `self_service = true`. Otherwise 403.
+- `GET` returns only their own keys, including those an administrator created for them. `?subject=` with someone else, or `?type=client`, is refused (403).
+- `POST` always creates a key for themselves: leave `subject` out or give their own `sub` (403 for anyone else's).
+- `DELETE` revokes only their own keys (404 for any other).
+
+```http
+POST   /v1/admin/clients/chat-app/api-keys    {"name": "laptop", "expires_in_days": 90}   → 201, key shown once
+GET    /v1/admin/clients/chat-app/api-keys                                               → your keys
+DELETE /v1/admin/clients/chat-app/api-keys/{id}                                          → 204
+```
+
+A revoked key stops working within `ACCESS_CACHE_TTL` (30 s by default).
 
 ## Portal
 
-[`portal/`](portal/) is a single-page app (React) for these endpoints, served by nginx, which also proxies `/v1/me`, `/v1/api-keys` and `/v1/admin/` to Envoy on the same origin. Users sign in with OpenID Connect (authorization code flow with PKCE). Users with `Gateway.User` manage their own API keys; administrators with `Gateway.Admin` manage models, client applications, limits and everyone's keys. Locally it runs on <http://localhost:3000> and signs in at the fake IdP. See [`portal/README.md`](portal/README.md) for the settings, the browser security measures and deployment.
+[`portal/`](portal/) is a single-page app (React) for these endpoints, served by nginx, which also proxies `/v1/me` and `/v1/admin/` to Envoy on the same origin. Users sign in with OpenID Connect (authorization code flow with PKCE). Users with `Gateway.User` manage their own API keys; administrators with `Gateway.Admin` manage models, client applications, limits and everyone's keys. Locally it runs on <http://localhost:3000> and signs in at the fake IdP. See [`portal/README.md`](portal/README.md) for the settings, the browser security measures and deployment.
 
 The portal is a client application like any other: a key a user creates there belongs to their bucket in the **portal's** client application (its client ID), so register the portal with `self_service` and give it limits. Entra ID makes `sub` unique per user and application, so the portal can't create a key for the same user in another client application's bucket.
 
@@ -127,35 +129,33 @@ The portal is a client application like any other: a key a user creates there be
 
 ## Rate limiting
 
-All limits are **per calendar month**. They reset on the 1st at 00:00 UTC.
+All budgets are **tokens per calendar month**. They reset on the 1st at 00:00 UTC.
 
-ext_authz returns, besides the identity, one entry per configured limit. A **slot** is `requests_month` or `tokens_month` (per bucket), `client_tokens_month` (per client application) or `global_tokens_month` (per model):
+ext_authz returns, besides the identity, one entry per configured budget. A **slot** is `tokens_month` (per bucket), `client_tokens_month` (per client application) or `global_tokens_month` (per model):
 
 ```json
 "bucket": "…", "client_app": "chat-app",
 "model": "gpt-4o", "client_model": "*", "requested_model": "gpt-4o",
-"rl_slot":  { "requests_month": "requests_month", "tokens_month": "tokens_month",
-              "client_tokens_month": "client_tokens_month", "global_tokens_month": "global_tokens_month" },
-"rl_limit": { "requests_month":      { "requests_per_unit": 5,        "unit": "MONTH" },
-              "tokens_month":        { "requests_per_unit": 1000,     "unit": "MONTH" },
+"rl_slot":  { "tokens_month": "tokens_month", "client_tokens_month": "client_tokens_month",
+              "global_tokens_month": "global_tokens_month" },
+"rl_limit": { "tokens_month":        { "requests_per_unit": 1000,     "unit": "MONTH" },
               "client_tokens_month": { "requests_per_unit": 50000,    "unit": "MONTH" },
               "global_tokens_month": { "requests_per_unit": 10000000, "unit": "MONTH" } }
 ```
 
-`model` and `client_model` are the row sets the bucket and client limits came from (the model itself or `*`), so a `*` budget is one counter for all the models it covers. The global limit is counted on `requested_model`.
+`requests_per_unit` is the rate limit server's name for the amount; here each token is one hit. `model` and `client_model` are the rows the bucket and client budgets came from (the model itself or `*`), so a `*` budget is one counter for all the models it covers. The global budget is counted on `requested_model`.
 
-`envoy.yaml` has seven rules:
+`envoy.yaml` has six rules:
 
 | Rule | Descriptor | Hits | Effect |
 |---|---|---|---|
-| `requests_month` | `bucket, model, limit=requests_month` + override `rl_limit.requests_month` | 1 | Counts and checks requests. |
-| `tokens_month`, check | `bucket, model, limit=tokens_month` + override `rl_limit.tokens_month` | 0 | Check only: rejected once the counter is over the limit. |
+| `tokens_month`, check | `bucket, model, limit=tokens_month` + override `rl_limit.tokens_month` | 0 | Check only: rejected once the counter is over the budget. |
 | `tokens_month`, stream done | same | `total_tokens` | Adds the real usage to the same counter. Never blocks this request. |
 | `client_tokens_month`, check / stream done | `client_app, model=<client_model>, limit=client_tokens_month` | 0 / `total_tokens` | The same for all buckets of the client application together. |
 | `global_tokens_month`, check / stream done | `model=<requested_model>, limit=global_tokens_month` | 0 / `total_tokens` | The same for all client applications together. |
 
 How the rules and the server handle this:
-- **Unconfigured slots are skipped.** A slot that isn't configured has no `rl_slot.<slot>` value, so Envoy doesn't generate that descriptor. A client app with only a token limit gets no request counter.
+- **Unconfigured slots are skipped.** A budget that isn't configured has no `rl_slot.<slot>` value, so Envoy doesn't generate that descriptor. A client app with only `bucket_tokens` gets no client-level counter.
 - **Overrides work without server config.** The rate limit server applies the override even though `envoy/ratelimit/llm.yaml` has no descriptors; only the domain must exist.
 - **Calendar months need a server setting.** The server only treats `MONTH` as a calendar month with `USE_CALENDAR_MONTH_RATE_LIMIT=true`. Without it, `MONTH` is a rolling 30-day window aligned to the Unix epoch, which doesn't match calendar months.
 - **Counter keys.** The Redis key is built from the descriptor entries and the start of the month, e.g. `llm_bucket_<id>_model_gpt-4o_limit_tokens_month_1796083200` (2026-12-01), `llm_client_app_chat-app_model_gpt-4o_limit_client_tokens_month_…` and `llm_model_gpt-4o_limit_global_tokens_month_…`. It expires when the month ends. It doesn't include the limit value, so changing a limit mid-month keeps the current count.
@@ -171,16 +171,12 @@ insert into models (id, monthly_token_limit) values ('gpt-4o', 50000000);
 -- its users may manage their own API keys (with the Gateway.User role)
 insert into client_applications (id, name, self_service) values ('chat-app', 'Chat application', true);
 
--- shared bucket for a team
-insert into buckets (client_app_id, name) values ('chat-app', 'team-a') returning id;
-insert into bucket_members (client_app_id, subject, bucket_id) values ('chat-app', 'alice', '<id>');
-
--- per month, per bucket: 500 requests AND 2,000,000 tokens on gpt-4o;
--- all of chat-app's buckets together: 20,000,000 tokens
-insert into model_limits (client_app_id, model, scope, kind, amount) values
-  ('chat-app', 'gpt-4o', 'bucket', 'requests', 500),
-  ('chat-app', 'gpt-4o', 'bucket', 'tokens',   2000000),
-  ('chat-app', 'gpt-4o', 'client', 'tokens',   20000000);
+-- tokens per month on gpt-4o: 2,000,000 per bucket, 20,000,000 for all of
+-- chat-app's buckets together; every other registered model (null model = `*`):
+-- 1,000,000 per bucket, one budget for all of them
+insert into model_limits (client_app_id, model, bucket_tokens, client_tokens) values
+  ('chat-app', 'gpt-4o', 2000000, 20000000),
+  ('chat-app', null,     1000000, null);
 ```
 
 Changes take effect within `ACCESS_CACHE_TTL`. Amounts are at most 4294967295, the API's uint32.
@@ -196,10 +192,9 @@ All settings come from `ACCESS_*` environment variables. [`llm-access/.env.examp
 | `ACCESS_DATABASE_MAX_CONNS` | `10` | connection pool size |
 | `ACCESS_DATABASE_ENTRA_AUTH` | `false` | sign in to Azure Database for PostgreSQL with a Microsoft Entra token for the app's managed identity instead of a password |
 | `ACCESS_AUTH_CLIENT_ID_CLAIMS` | `client_id,azp` | first non-empty claim is the client application |
-| `ACCESS_AUTH_AUTO_CREATE_BUCKETS` | `true` | personal bucket for unmapped users; `false` → 403 |
 | `ACCESS_AUTH_ROLES_CLAIM` | `roles` | claim with the caller's roles: a list or a space-separated string |
 | `ACCESS_AUTH_ADMIN_ROLE` | `Gateway.Admin` | role value for the admin API |
-| `ACCESS_AUTH_USER_ROLE` | `Gateway.User` | role value for self-service API keys |
+| `ACCESS_AUTH_USER_ROLE` | `Gateway.User` | role value for users' own API keys |
 | `ACCESS_CACHE_TTL` | `30s` | identities, key lookups and limits |
 | `ACCESS_CACHE_MAX_PRINCIPALS` | `100000` | cache size |
 | `ACCESS_CACHE_MAX_MODEL_LIMITS` | `10000` | cache size |
@@ -281,10 +276,9 @@ For a service principal or workload identity instead of a managed identity, chan
 - `db-init/`: the init job's image: creates the database and roles, applies the migrations.
 - `bruno/`: Bruno collection with test requests.
 - `portal/`: the portal: React app, nginx configuration and Dockerfile (see its README).
-- `llm-access/migrations/`: configuration tables (`001_schema.sql`): client applications, buckets, API keys, models and model limits.
+- `llm-access/migrations/`: configuration tables (`001_schema.sql`): client applications, API keys, models and model limits.
 - `llm-access/internal/authz`: ext_authz (JWT claims or API key → bucket, model check, limit metadata). The model is `model` from the request body, or the one a route names in its ext_authz `context_extensions` (the Azure provider routes).
-- `llm-access/internal/apikeys`: self-service API key endpoints.
-- `llm-access/internal/admin`: admin API.
+- `llm-access/internal/admin`: admin API, including users' own API keys (`keys.go`).
 - `llm-access/internal/me`: `GET /v1/me`.
 - `llm-access/internal/store`: all SQL.
 - `llm-access/internal/config`: reads the `ACCESS_*` environment variables.
@@ -300,7 +294,7 @@ bash llm-access/testing/e2e.sh
 docker compose -p llmgw down -v
 ```
 
-`e2e.sh` runs 130 checks: authentication failures, model access, OAuth2 and API key calls, the `GW_` prefix, API keys refused outside the Authorization header, credential stripping, a monthly token budget shared by two users and an API key, a monthly request limit, the reset at the start of next month, the `'*'` fallback, forged `x-gw-*` headers, key list/revoke, the user role and the self-service switch, the admin API (access, models, clients, limits, user and client keys), a global token limit shared by two client applications, a client-level token limit shared by three users, unregistered and disabled models, `/v1/me`, the portal container (security headers, `/config.json`, the API proxy and the paths it refuses), the fake IdP's authorization code flow with PKCE and refresh token rotation, and one OTLP log record per request with none dropped. All passed on 2026-12-22 with `envoyproxy/envoy:dev` (1.41.0-dev), `envoyproxy/ratelimit:master` and `otel/opentelemetry-collector-contrib:0.167.0`. Run it on a fresh stack (`down -v`): the counters last the whole month.
+`e2e.sh` runs 160 checks: authentication failures, model access, OAuth2 and API key calls, the `GW_` prefix, API keys refused outside the Authorization header, credential stripping, a monthly token budget shared by a user's OAuth2 calls and API key, separate budgets per user, the reset at the start of next month, the `'*'` fallback, forged `x-gw-*` headers, key list/revoke, the user role and the self-service switch, the admin API (access, models, clients, limits, user and client keys), a global token limit shared by two client applications, a client-level token limit shared by three users, unregistered and disabled models, `/v1/me`, the portal container (security headers, `/config.json`, the API proxy and the paths it refuses), the fake IdP's authorization code flow with PKCE and refresh token rotation, and one OTLP log record per request with none dropped. All passed on 2026-12-22 with `envoyproxy/envoy:dev` (1.41.0-dev), `envoyproxy/ratelimit:master` and `otel/opentelemetry-collector-contrib:0.167.0`. Run it on a fresh stack (`down -v`): the counters last the whole month.
 
 ### Bruno collection
 
@@ -315,7 +309,6 @@ It can be run repeatedly on the same stack: chat calls use gpt-4.1 (chat-app's l
 
 ## Known behaviour and limits
 
-- **Rejected requests are still counted.** This is how the stock server works: it always increments. A request refused because the token budget is used up still counts towards the monthly request limit. `STOP_CACHE_KEY_INCREMENT_WHEN_OVERLIMIT=true` on the rate limit server changes this, but it also stops counting when another key is only *near* its limit.
 - **The token check rejects only when the counter is *over* the limit (`used > limit`).** At exactly the limit, one more request passes.
 - **One request can overshoot the token budget.** The charge is sent after the stream, so the budget is enforced from the next request. Concurrent streams can all pass the check before any is charged.
 - **A client that disconnects mid-stream is not charged tokens.**

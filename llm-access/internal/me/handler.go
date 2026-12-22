@@ -31,7 +31,8 @@ type Response struct {
 	// admin and/or user: the gateway roles the access token carries.
 	Roles []string `json:"roles"`
 	// The token's client application is registered and lets its users manage their
-	// own API keys. With the user role, the caller may use /v1/api-keys.
+	// own API keys. With the user role, the caller may then manage their own keys
+	// at /v1/admin/clients/{client_app}/api-keys.
 	SelfService bool `json:"self_service"`
 }
 

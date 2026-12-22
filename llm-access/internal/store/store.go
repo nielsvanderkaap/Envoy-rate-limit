@@ -4,20 +4,21 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-
-	"example.com/llm-access/internal/limits"
 )
 
 var (
 	ErrNotFound      = errors.New("not found")
 	ErrUnknownClient = errors.New("unknown client application")
 	ErrUnknownModel  = errors.New("unknown model")
-	ErrNoBucket      = errors.New("no bucket for this user")
 )
 
 type Store struct {
@@ -28,94 +29,57 @@ func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
 
 // Principal is who a request is counted against.
 type Principal struct {
-	BucketID    string
+	BucketID    string // BucketID(ClientAppID, Subject)
 	ClientAppID string
 	Subject     string // the user (JWT sub, or the user an API key belongs to); empty for a client's API key
 	APIKeyID    string // set when authenticated with an API key
 }
 
-// ResolveOAuth maps (client_id, sub) to a bucket. When autoCreate is set and the
-// user has no bucket yet, a personal bucket is created for them.
-func (s *Store) ResolveOAuth(ctx context.Context, clientID, sub string, autoCreate bool) (Principal, error) {
-	p := Principal{ClientAppID: clientID, Subject: sub}
-	err := s.pool.QueryRow(ctx,
-		`select bucket_id::text from bucket_members where client_app_id = $1 and subject = $2`,
-		clientID, sub).Scan(&p.BucketID)
-	if err == nil {
-		return p, nil
+// BucketID is what usage is counted against: a user of a client application, or
+// (subject "") the client application's own API keys. It isn't stored: it is the
+// first 128 bits of a SHA-256 of the two, so the rate limit counters, x-gw-bucket
+// and the access log carry a short id instead of the subject.
+func BucketID(clientAppID, subject string) string {
+	// The length prefix keeps (a:b, c) and (a, b:c) apart.
+	in := fmt.Sprintf("client:%d:%s", len(clientAppID), clientAppID)
+	if subject != "" {
+		in = fmt.Sprintf("user:%d:%s:%s", len(clientAppID), clientAppID, subject)
 	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return p, err
-	}
+	sum := sha256.Sum256([]byte(in))
+	return hex.EncodeToString(sum[:16])
+}
 
+// ResolveOAuth returns the principal of user sub of client application clientID.
+// ErrUnknownClient when the client application isn't registered.
+func (s *Store) ResolveOAuth(ctx context.Context, clientID, sub string) (Principal, error) {
 	var exists bool
 	if err := s.pool.QueryRow(ctx,
 		`select exists (select 1 from client_applications where id = $1)`, clientID).Scan(&exists); err != nil {
-		return p, err
+		return Principal{}, err
 	}
 	if !exists {
-		return p, ErrUnknownClient
+		return Principal{}, ErrUnknownClient
 	}
-	if !autoCreate {
-		return p, ErrNoBucket
-	}
-
-	// Personal bucket. Concurrent first requests for the same user end up with the same row.
-	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		bucketID, err := ensureBucket(ctx, tx, clientID, "user:"+sub)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `
-			insert into bucket_members (client_app_id, subject, bucket_id) values ($1, $2, $3::text::uuid)
-			on conflict do nothing`, clientID, sub, bucketID); err != nil {
-			return err
-		}
-		return tx.QueryRow(ctx,
-			`select bucket_id::text from bucket_members where client_app_id = $1 and subject = $2`,
-			clientID, sub).Scan(&p.BucketID)
-	})
-	return p, err
+	return Principal{BucketID: BucketID(clientID, sub), ClientAppID: clientID, Subject: sub}, nil
 }
 
-// ClientBucketName is the bucket that a client application's own API keys count against.
-const ClientBucketName = "client"
-
-// ClientBucket returns the bucket of the client application's own API keys,
-// creating it on first use.
-func (s *Store) ClientBucket(ctx context.Context, clientID string) (string, error) {
-	return ensureBucket(ctx, s.pool, clientID, ClientBucketName)
-}
-
-type querier interface {
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
-}
-
-func ensureBucket(ctx context.Context, q querier, clientID, name string) (string, error) {
-	var id string
-	err := q.QueryRow(ctx, `
-		insert into buckets (client_app_id, name) values ($1, $2)
-		on conflict (client_app_id, name) do update set name = excluded.name
-		returning id::text`, clientID, name).Scan(&id)
-	return id, err
-}
-
-// ResolveAPIKey finds the bucket of a valid (not revoked, not expired) API key.
+// ResolveAPIKey finds the principal of a valid (not revoked, not expired) API key.
 func (s *Store) ResolveAPIKey(ctx context.Context, keyHash []byte) (Principal, error) {
 	var p Principal
 	err := s.pool.QueryRow(ctx, `
-		select k.id::text, k.bucket_id::text, b.client_app_id, coalesce(k.subject, '')
-		  from api_keys k join buckets b on b.id = k.bucket_id
+		select k.id::text, k.client_app_id, coalesce(k.subject, '')
+		  from api_keys k
 		 where k.key_hash = $1
 		   and k.revoked_at is null
 		   and (k.expires_at is null or k.expires_at > now())`, keyHash).
-		Scan(&p.APIKeyID, &p.BucketID, &p.ClientAppID, &p.Subject)
+		Scan(&p.APIKeyID, &p.ClientAppID, &p.Subject)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return p, ErrNotFound
 	}
 	if err != nil {
 		return p, err
 	}
+	p.BucketID = BucketID(p.ClientAppID, p.Subject)
 	// At most one write per key per minute.
 	_, _ = s.pool.Exec(ctx, `
 		update api_keys set last_used_at = now()
@@ -123,36 +87,26 @@ func (s *Store) ResolveAPIKey(ctx context.Context, keyHash []byte) (Principal, e
 	return p, nil
 }
 
-// Limit scopes in model_limits.
-const (
-	ScopeBucket = "bucket" // each bucket of the client application
-	ScopeClient = "client" // all buckets of the client application together
-)
+// Budget is a monthly token budget, and the model_limits row it came from: the
+// model itself, or "*" for the row covering every model.
+type Budget struct {
+	Model  string
+	Tokens uint64
+}
 
-// ModelAccess is what one client application may do with one model, and the
-// limits that apply.
+// ModelAccess is what one client application may do with one model, and the token
+// budgets that apply. A nil budget is no limit of that kind.
 type ModelAccess struct {
 	Registered bool // the model is in the models table
 	Enabled    bool
-	// Global are the model's limits for all client applications together.
-	Global []limits.Limit
-	// Bucket and Client are the client application's limits per bucket and for all
-	// its buckets together. Each scope takes the model's own rows, or else the '*'
-	// rows; BucketModel and ClientModel name that row set ("" when there is none).
-	BucketModel string
-	Bucket      []limits.Limit
-	ClientModel string
-	Client      []limits.Limit
+	Global     *uint64 // the model's tokens per month for all client applications together
+	Bucket     *Budget // per bucket of the client application
+	Client     *Budget // all buckets of the client application together
 }
 
-// ClientAllowed reports whether the client application has limits for the model,
-// its own or '*', in either scope.
-func (a ModelAccess) ClientAllowed() bool { return a.BucketModel != "" || a.ClientModel != "" }
-
-type limitRow struct {
-	Model, Scope, Kind string
-	Amount             int64
-}
+// ClientAllowed reports whether the client application has a budget for the model,
+// its own or '*'.
+func (a ModelAccess) ClientAllowed() bool { return a.Bucket != nil || a.Client != nil }
 
 func (s *Store) ModelAccess(ctx context.Context, clientAppID, model string) (ModelAccess, error) {
 	var a ModelAccess
@@ -167,37 +121,36 @@ func (s *Store) ModelAccess(ctx context.Context, clientAppID, model string) (Mod
 	}
 	a.Registered = true
 	if global != nil {
-		a.Global = []limits.Limit{{Kind: limits.Tokens, Amount: uint64(*global)}}
+		g := uint64(*global)
+		a.Global = &g
 	}
 
 	rows, _ := s.pool.Query(ctx, `
-		select model, scope, kind, amount from model_limits
-		 where client_app_id = $1 and model in ($2, '*')`, clientAppID, model)
-	lr, err := pgx.CollectRows(rows, pgx.RowToStructByPos[limitRow])
+		select `+limitColumns+` from model_limits
+		 where client_app_id = $1 and (model = $2 or model is null)`, clientAppID, model)
+	ls, err := pgx.CollectRows(rows, pgx.RowToStructByPos[ModelLimits])
 	if err != nil {
 		return a, err
 	}
-	a.BucketModel, a.Bucket = pickLimits(lr, model, ScopeBucket)
-	a.ClientModel, a.Client = pickLimits(lr, model, ScopeClient)
+	a.Bucket, a.Client = pickBudgets(ls, model)
 	return a, nil
 }
 
-// pickLimits returns the limits of one scope: the model's own rows, or else the '*' rows.
-func pickLimits(rows []limitRow, model, scope string) (string, []limits.Limit) {
-	byModel := map[string][]limits.Limit{}
-	for _, r := range rows {
-		k, ok := limits.ParseKind(r.Kind)
-		if r.Scope != scope || !ok {
-			continue
+// pickBudgets takes each kind of budget from the model's own row, or else from the
+// '*' row.
+func pickBudgets(rows []ModelLimits, model string) (bucket, client *Budget) {
+	pick := func(tokens func(ModelLimits) *int64) *Budget {
+		for _, m := range []string{model, "*"} {
+			for _, r := range rows {
+				if t := tokens(r); r.Model == m && t != nil {
+					return &Budget{Model: m, Tokens: uint64(*t)}
+				}
+			}
 		}
-		byModel[r.Model] = append(byModel[r.Model], limits.Limit{Kind: k, Amount: uint64(r.Amount)})
+		return nil
 	}
-	for _, m := range []string{model, "*"} {
-		if ls, ok := byModel[m]; ok {
-			return m, ls
-		}
-	}
-	return "", nil
+	return pick(func(r ModelLimits) *int64 { return r.BucketTokens }),
+		pick(func(r ModelLimits) *int64 { return r.ClientTokens })
 }
 
 // --- Models -------------------------------------------------------------------
@@ -235,14 +188,10 @@ func (s *Store) PutModel(ctx context.Context, m Model) (_ Model, created bool, e
 	return m, created, err
 }
 
-// DeleteModel removes a model and every client application's limits for it.
+// DeleteModel removes a model and, through the foreign key, every client
+// application's limits for it.
 func (s *Store) DeleteModel(ctx context.Context, id string) error {
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `delete from model_limits where model = $1`, id); err != nil {
-			return err
-		}
-		return affected(tx.Exec(ctx, `delete from models where id = $1`, id))
-	})
+	return affected(s.pool.Exec(ctx, `delete from models where id = $1`, id))
 }
 
 // --- Client applications ------------------------------------------------------
@@ -277,106 +226,58 @@ func (s *Store) PutClientApp(ctx context.Context, c ClientApp) (_ ClientApp, cre
 	return c, created, err
 }
 
-// DeleteClientApp removes a client application with its buckets, members, API keys
-// and limits.
+// DeleteClientApp removes a client application with its API keys and limits.
 func (s *Store) DeleteClientApp(ctx context.Context, id string) error {
 	return affected(s.pool.Exec(ctx, `delete from client_applications where id = $1`, id))
 }
 
 // --- Limits of a client application -------------------------------------------
 
-// Amounts are monthly limits; nil means no limit of that kind.
-type Amounts struct {
-	Requests *int64 `json:"requests,omitempty"`
-	Tokens   *int64 `json:"tokens,omitempty"`
-}
-
-func (a *Amounts) empty() bool { return a == nil || (a.Requests == nil && a.Tokens == nil) }
-
-// ModelLimits are a client application's limits for one model, or for '*'.
+// ModelLimits are a client application's monthly token budgets for one model, or
+// for '*'. nil: no budget of that kind.
 type ModelLimits struct {
-	Model  string   `json:"model"`
-	Bucket *Amounts `json:"bucket,omitempty"` // per bucket
-	Client *Amounts `json:"client,omitempty"` // all buckets together (tokens only)
+	Model        string `json:"model"`
+	BucketTokens *int64 `json:"bucket_tokens,omitempty"` // per bucket
+	ClientTokens *int64 `json:"client_tokens,omitempty"` // all buckets together
 }
+
+// limitColumns read a model_limits row as ModelLimits: a null model is '*'.
+const limitColumns = `coalesce(model, '*'), bucket_tokens, client_tokens`
 
 func (s *Store) ClientLimits(ctx context.Context, clientID string) ([]ModelLimits, error) {
 	rows, _ := s.pool.Query(ctx, `
-		select model, scope, kind, amount from model_limits
-		 where client_app_id = $1 order by model, scope, kind`, clientID)
-	lr, err := pgx.CollectRows(rows, pgx.RowToStructByPos[limitRow])
-	if err != nil {
-		return nil, err
-	}
-	out := []ModelLimits{}
-	for _, r := range lr {
-		if len(out) == 0 || out[len(out)-1].Model != r.Model {
-			out = append(out, ModelLimits{Model: r.Model})
-		}
-		ml := &out[len(out)-1]
-		scope := &ml.Bucket
-		if r.Scope == ScopeClient {
-			scope = &ml.Client
-		}
-		if *scope == nil {
-			*scope = &Amounts{}
-		}
-		amount := r.Amount
-		switch r.Kind {
-		case "requests":
-			(*scope).Requests = &amount
-		case "tokens":
-			(*scope).Tokens = &amount
-		}
-	}
-	return out, nil
+		select `+limitColumns+` from model_limits
+		 where client_app_id = $1 order by model nulls first`, clientID)
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[ModelLimits])
 }
 
 // PutClientLimits replaces a client application's limits for one model (or '*').
 // ErrUnknownClient or ErrUnknownModel when either isn't registered.
 func (s *Store) PutClientLimits(ctx context.Context, clientID string, ml ModelLimits) error {
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		var clientOK, modelOK bool
-		if err := tx.QueryRow(ctx, `
-			select exists (select 1 from client_applications where id = $1),
-			       $2 = '*' or exists (select 1 from models where id = $2)`, clientID, ml.Model).
-			Scan(&clientOK, &modelOK); err != nil {
-			return err
-		}
-		switch {
-		case !clientOK:
+	_, err := s.pool.Exec(ctx, `
+		insert into model_limits (client_app_id, model, bucket_tokens, client_tokens)
+		values ($1, nullif($2, '*'), $3, $4)
+		on conflict (client_app_id, model) do update
+		   set bucket_tokens = excluded.bucket_tokens, client_tokens = excluded.client_tokens`,
+		clientID, ml.Model, ml.BucketTokens, ml.ClientTokens)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23503" { // foreign_key_violation
+		switch pgErr.ConstraintName {
+		case "model_limits_client_app_id_fkey":
 			return ErrUnknownClient
-		case !modelOK:
+		case "model_limits_model_fkey":
 			return ErrUnknownModel
 		}
-		if _, err := tx.Exec(ctx,
-			`delete from model_limits where client_app_id = $1 and model = $2`, clientID, ml.Model); err != nil {
-			return err
-		}
-		for scope, a := range map[string]*Amounts{ScopeBucket: ml.Bucket, ScopeClient: ml.Client} {
-			if a.empty() {
-				continue
-			}
-			for kind, amount := range map[string]*int64{"requests": a.Requests, "tokens": a.Tokens} {
-				if amount == nil {
-					continue
-				}
-				if _, err := tx.Exec(ctx, `
-					insert into model_limits (client_app_id, model, scope, kind, amount)
-					values ($1, $2, $3, $4, $5)`, clientID, ml.Model, scope, kind, *amount); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	})
+	}
+	return err
 }
 
 // DeleteClientLimits removes a client application's limits for one model, which
 // takes the model away from it (unless '*' limits cover it).
 func (s *Store) DeleteClientLimits(ctx context.Context, clientID, model string) error {
 	return affected(s.pool.Exec(ctx,
-		`delete from model_limits where client_app_id = $1 and model = $2`, clientID, model))
+		`delete from model_limits where client_app_id = $1 and model is not distinct from nullif($2, '*')`,
+		clientID, model))
 }
 
 // --- API keys -----------------------------------------------------------------
@@ -387,7 +288,6 @@ type APIKey struct {
 	Name        string `json:"name"`
 	Prefix      string `json:"prefix"`
 	ClientAppID string `json:"client_app_id"`
-	BucketID    string `json:"bucket_id"`
 	// Subject is the user the key belongs to; empty for a key of the client application.
 	Subject    string     `json:"subject,omitempty"`
 	CreatedBy  string     `json:"created_by"`
@@ -397,14 +297,14 @@ type APIKey struct {
 	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
 }
 
-const apiKeyColumns = `k.id::text, k.name, k.prefix, b.client_app_id, k.bucket_id::text,
-	coalesce(k.subject, ''), k.created_by, k.created_at, k.expires_at, k.revoked_at, k.last_used_at`
+const apiKeyColumns = `id::text, name, prefix, client_app_id, coalesce(subject, ''), created_by,
+	created_at, expires_at, revoked_at, last_used_at`
 
 // NewAPIKey is a key to store. Subject is empty for a key of the client application.
 type NewAPIKey struct {
-	BucketID, Subject, CreatedBy, Name, Prefix string
-	Hash                                       []byte
-	ExpiresAt                                  *time.Time
+	ClientAppID, Subject, CreatedBy, Name, Prefix string
+	Hash                                          []byte
+	ExpiresAt                                     *time.Time
 }
 
 func (s *Store) CreateAPIKey(ctx context.Context, n NewAPIKey) (APIKey, error) {
@@ -413,31 +313,11 @@ func (s *Store) CreateAPIKey(ctx context.Context, n NewAPIKey) (APIKey, error) {
 		subject = &n.Subject
 	}
 	rows, _ := s.pool.Query(ctx, `
-		with k as (
-			insert into api_keys (bucket_id, subject, created_by, name, prefix, key_hash, expires_at)
-			values ($1::text::uuid, $2, $3, $4, $5, $6, $7)
-			returning *)
-		select `+apiKeyColumns+` from k join buckets b on b.id = k.bucket_id`,
-		n.BucketID, subject, n.CreatedBy, n.Name, n.Prefix, n.Hash, n.ExpiresAt)
+		insert into api_keys (client_app_id, subject, created_by, name, prefix, key_hash, expires_at)
+		values ($1, $2, $3, $4, $5, $6, $7)
+		returning `+apiKeyColumns,
+		n.ClientAppID, subject, n.CreatedBy, n.Name, n.Prefix, n.Hash, n.ExpiresAt)
 	return collectOne(rows, pgx.RowToStructByPos[APIKey])
-}
-
-// ListAPIKeys returns a user's keys in a bucket, newest first: the ones they
-// created and the ones an administrator created for them.
-func (s *Store) ListAPIKeys(ctx context.Context, bucketID, subject string) ([]APIKey, error) {
-	rows, _ := s.pool.Query(ctx, `
-		select `+apiKeyColumns+` from api_keys k join buckets b on b.id = k.bucket_id
-		 where k.bucket_id = $1::text::uuid and k.subject = $2
-		 order by k.created_at desc`, bucketID, subject)
-	return pgx.CollectRows(rows, pgx.RowToStructByPos[APIKey])
-}
-
-// RevokeAPIKey revokes one of a user's keys. ErrNotFound if there is no such active key.
-func (s *Store) RevokeAPIKey(ctx context.Context, id, bucketID, subject string) error {
-	return affected(s.pool.Exec(ctx, `
-		update api_keys set revoked_at = now()
-		 where id::text = $1 and bucket_id = $2::text::uuid and subject = $3 and revoked_at is null`,
-		id, bucketID, subject))
 }
 
 // KeyFilter narrows ClientAPIKeys. Zero values match everything.
@@ -449,22 +329,21 @@ type KeyFilter struct {
 // ClientAPIKeys returns all API keys of a client application, newest first.
 func (s *Store) ClientAPIKeys(ctx context.Context, clientID string, f KeyFilter) ([]APIKey, error) {
 	rows, _ := s.pool.Query(ctx, `
-		select `+apiKeyColumns+` from api_keys k join buckets b on b.id = k.bucket_id
-		 where b.client_app_id = $1
-		   and ($2 = '' or k.subject = $2)
-		   and (not $3 or k.subject is null)
-		 order by k.created_at desc`, clientID, f.Subject, f.ClientOnly)
+		select `+apiKeyColumns+` from api_keys
+		 where client_app_id = $1
+		   and ($2 = '' or subject = $2)
+		   and (not $3 or subject is null)
+		 order by created_at desc`, clientID, f.Subject, f.ClientOnly)
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[APIKey])
 }
 
-// RevokeClientAPIKey revokes any key of a client application. ErrNotFound if there
-// is no such active key.
-func (s *Store) RevokeClientAPIKey(ctx context.Context, clientID, id string) error {
+// RevokeAPIKey revokes a key of a client application; with subject, only if it is
+// that user's. ErrNotFound if there is no such active key.
+func (s *Store) RevokeAPIKey(ctx context.Context, clientID, id, subject string) error {
 	return affected(s.pool.Exec(ctx, `
-		update api_keys k set revoked_at = now()
-		  from buckets b
-		 where b.id = k.bucket_id and b.client_app_id = $1 and k.id::text = $2 and k.revoked_at is null`,
-		clientID, id))
+		update api_keys set revoked_at = now()
+		 where client_app_id = $1 and id::text = $2 and ($3 = '' or subject = $3) and revoked_at is null`,
+		clientID, id, subject))
 }
 
 // --- helpers ------------------------------------------------------------------

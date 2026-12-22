@@ -1,5 +1,5 @@
--- LLM gateway configuration: client applications, buckets, API keys, registered
--- models and model limits. Usage is counted by the Envoy rate limit server (Redis),
+-- LLM gateway configuration: client applications, API keys, registered models and
+-- their monthly token budgets. Usage is counted by the Envoy rate limit server (Redis),
 -- not here. Managed through the admin API (/v1/admin/..., Gateway.Admin role) or
 -- with SQL.
 
@@ -13,48 +13,32 @@ create table client_applications (
     created_at    timestamptz not null default now()
 );
 
--- A bucket is what usage is counted against. It belongs to one client application,
--- so the limits of that application apply to it.
-create table buckets (
+-- Users aren't stored: a user is (client_id, sub) from the access token, and each
+-- user of a client application has a budget of their own (a bucket, see llm-access).
+
+-- API keys of a user (subject) of a client application, or of the client
+-- application itself (subject null). A user's key shares that user's budget; the
+-- client application's own keys share one budget. created_by is who created it:
+-- the user, or an administrator. Only the SHA-256 of the key is stored.
+create table api_keys (
     id             uuid primary key default gen_random_uuid(),
     client_app_id  text not null references client_applications(id) on delete cascade,
+    subject        text,                      -- sub of the user it belongs to; null = the client application
+    created_by     text not null,             -- sub of the user or administrator who created it
     name           text not null,
+    prefix         text not null,             -- first characters, to recognise the key
+    key_hash       bytea not null unique,
     created_at     timestamptz not null default now(),
-    unique (client_app_id, name)
+    expires_at     timestamptz,
+    revoked_at     timestamptz,
+    last_used_at   timestamptz
 );
-
--- (client_id, sub) -> bucket. Several users can share one bucket.
-create table bucket_members (
-    client_app_id  text not null references client_applications(id) on delete cascade,
-    subject        text not null,
-    bucket_id      uuid not null references buckets(id) on delete cascade,
-    created_at     timestamptz not null default now(),
-    primary key (client_app_id, subject)
-);
-create index bucket_members_bucket_idx on bucket_members (bucket_id);
-
--- API keys of a bucket. A key belongs to a user (subject) or to the client
--- application itself (subject null). created_by is who created it: the user, or an
--- administrator. Only the SHA-256 of the key is stored.
-create table api_keys (
-    id            uuid primary key default gen_random_uuid(),
-    bucket_id     uuid not null references buckets(id) on delete cascade,
-    subject       text,                       -- sub of the user it belongs to; null = the client application
-    created_by    text not null,              -- sub of the user or administrator who created it
-    name          text not null,
-    prefix        text not null,              -- first characters, to recognise the key
-    key_hash      bytea not null unique,
-    created_at    timestamptz not null default now(),
-    expires_at    timestamptz,
-    revoked_at    timestamptz,
-    last_used_at  timestamptz
-);
-create index api_keys_bucket_idx on api_keys (bucket_id, subject);
+create index api_keys_owner_idx on api_keys (client_app_id, subject);
 
 -- Models that can be called. A model must be registered and enabled here, and the
--- client application must have limits for it (or '*' limits) in model_limits.
+-- client application must have limits for it, or for every model, in model_limits.
 create table models (
-    id                   text primary key check (id <> '*'),  -- as in model_limits, e.g. 'gpt-4o' or 'primary/gpt-5.4'
+    id                   text primary key check (id <> '*'),  -- e.g. 'gpt-4o' or 'primary/gpt-5.4'
     description          text not null default '',
     enabled              boolean not null default true,
     -- Tokens per calendar month (UTC) for all client applications together; null = no
@@ -64,19 +48,18 @@ create table models (
     updated_at           timestamptz not null default now()
 );
 
--- Monthly limits per client application and model: at most `amount` requests or
--- tokens per calendar month (UTC). model '*' covers every model without its own
--- rows, as one shared budget. A model with no rows and no '*' rows is not available
--- to that application.
--- A limit applies to each bucket of the client application (scope 'bucket': a
--- user's personal bucket, or a bucket a team shares) or to all its buckets together
--- (scope 'client', tokens only).
+-- Monthly token budgets per client application and model, per calendar month (UTC):
+-- bucket_tokens for each bucket of the client application (each user, and the
+-- client application's own keys), client_tokens for all of them together. null: no
+-- budget of that kind. A null model (shown as '*' in the admin API) covers every
+-- registered model without its own budget of that kind, as one shared budget. A
+-- model with neither its own row nor a null-model row is not available to that
+-- client application. Amounts are uint32 in the rate limit API.
 create table model_limits (
     client_app_id  text not null references client_applications(id) on delete cascade,
-    model          text not null,
-    scope          text not null default 'bucket' check (scope in ('bucket', 'client')),
-    kind           text not null check (kind in ('requests', 'tokens')),
-    amount         bigint not null check (amount between 0 and 4294967295), -- uint32 in the rate limit API
-    primary key (client_app_id, model, scope, kind),
-    constraint model_limits_client_tokens_only check (scope = 'bucket' or kind = 'tokens')
+    model          text references models(id) on delete cascade,  -- null = every model ('*')
+    bucket_tokens  bigint check (bucket_tokens between 0 and 4294967295),
+    client_tokens  bigint check (client_tokens between 0 and 4294967295),
+    unique nulls not distinct (client_app_id, model),
+    check (bucket_tokens is not null or client_tokens is not null)
 );

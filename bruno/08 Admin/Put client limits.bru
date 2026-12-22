@@ -16,21 +16,20 @@ auth:bearer {
 
 body:json {
   {
-    "bucket": { "requests": 1000, "tokens": 100000 },
-    "client": { "tokens": 1000000 }
+    "bucket_tokens": 100000,
+    "client_tokens": 1000000
   }
 }
 
 tests {
   test("status 200", function () {
     expect(res.status).to.equal(200);
-    expect(res.body.client.tokens).to.equal(1000000);
+    expect(res.body.client_tokens).to.equal(1000000);
   });
 }
 
 docs {
-  Replaces chat-app's limits for `bruno-model`: per bucket (a user's personal bucket,
-  or a team's shared one) 1000 requests and 100,000 tokens a month; for all of
-  chat-app's buckets together 1,000,000 tokens a month. Client-level limits are
-  tokens only.
+  Replaces chat-app's token budgets for `bruno-model`: 100,000 tokens a month per
+  bucket (each user's, and chat-app's own), and 1,000,000 tokens a month for all of
+  chat-app's buckets together.
 }

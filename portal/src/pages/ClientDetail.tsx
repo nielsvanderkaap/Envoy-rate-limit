@@ -77,7 +77,7 @@ export function ClientDetail() {
               }}
             >
               <p>
-                Delete <strong>{c.name}</strong>? This also removes its buckets, their members, all its API keys and its limits. Its users can
+                Delete <strong>{c.name}</strong>? This also removes all its API keys and its limits. Its users can
                 no longer call the gateway.
               </p>
             </ConfirmDialog>
@@ -102,8 +102,8 @@ function Limits({ clientId, limits, reload }: { clientId: string; limits: ModelL
         </button>
       </div>
       <p className="muted">
-        Per calendar month. <strong>Per bucket</strong> applies to each user's personal bucket or a team's shared one;{' '}
-        <strong>client</strong> is all buckets of this application together. <code>*</code> covers every registered model without its own
+        Token budgets per calendar month. <strong>Per bucket</strong> applies to each user's bucket and the application's own;{' '}
+        <strong>client total</strong> is all buckets of this application together. <code>*</code> covers every registered model without its own
         limits, as one shared budget. A model without limits (and no <code>*</code>) is refused.
       </p>
       {limits.length === 0 ? (
@@ -114,7 +114,6 @@ function Limits({ clientId, limits, reload }: { clientId: string; limits: ModelL
             <thead>
               <tr>
                 <th>Model</th>
-                <th className="num">Requests per bucket</th>
                 <th className="num">Tokens per bucket</th>
                 <th className="num">Tokens, client total</th>
                 <th>
@@ -129,9 +128,8 @@ function Limits({ clientId, limits, reload }: { clientId: string; limits: ModelL
                     <code>{l.model}</code>
                     {l.model === '*' && <span className="muted small"> every other model</span>}
                   </td>
-                  <td className="num">{fmtNumber(l.bucket?.requests)}</td>
-                  <td className="num">{fmtNumber(l.bucket?.tokens)}</td>
-                  <td className="num">{fmtNumber(l.client?.tokens)}</td>
+                  <td className="num">{fmtNumber(l.bucket_tokens)}</td>
+                  <td className="num">{fmtNumber(l.client_tokens)}</td>
                   <td className="row-actions">
                     <button className="small" onClick={() => setEditing(l)}>
                       Edit
@@ -197,9 +195,8 @@ function LimitsDialog({
   const str = (n: number | undefined) => (n === undefined ? '' : String(n))
   const models = useLoad(() => (isNew ? api.models() : Promise.resolve([])), [api, isNew])
   const [model, setModel] = useState(l?.model ?? '')
-  const [requests, setRequests] = useState(str(l?.bucket?.requests))
-  const [tokens, setTokens] = useState(str(l?.bucket?.tokens))
-  const [clientTokens, setClientTokens] = useState(str(l?.client?.tokens))
+  const [bucketTokens, setBucketTokens] = useState(str(l?.bucket_tokens))
+  const [clientTokens, setClientTokens] = useState(str(l?.client_tokens))
 
   const choices = ['*', ...(models.data ?? []).map((m) => m.id)].filter((m) => !taken.includes(m))
 
@@ -210,15 +207,14 @@ function LimitsDialog({
       onClose={onClose}
       onSubmit={async () => {
         if (model === '') throw new Error('Choose a model.')
-        const bucket = { requests: parseAmount('Requests per bucket', requests), tokens: parseAmount('Tokens per bucket', tokens) }
-        const client = { tokens: parseAmount('Client tokens', clientTokens) }
-        if (bucket.requests === undefined && bucket.tokens === undefined && client.tokens === undefined) {
-          throw new Error('Set at least one limit. To take the model away, remove its limits instead.')
+        const budgets = {
+          bucket_tokens: parseAmount('Tokens per bucket', bucketTokens),
+          client_tokens: parseAmount('Tokens for the whole application', clientTokens),
         }
-        await api.putLimits(clientId, model, {
-          bucket: bucket.requests === undefined && bucket.tokens === undefined ? undefined : bucket,
-          client: client.tokens === undefined ? undefined : client,
-        })
+        if (budgets.bucket_tokens === undefined && budgets.client_tokens === undefined) {
+          throw new Error('Set at least one budget. To take the model away, remove its limits instead.')
+        }
+        await api.putLimits(clientId, model, budgets)
         onSaved()
       }}
     >
@@ -236,14 +232,10 @@ function LimitsDialog({
         </label>
       )}
       <ErrorBox error={models.error} />
-      <p className="muted small">Per calendar month. Leave a field empty for no limit of that kind.</p>
-      <label>
-        Requests per bucket
-        <input value={requests} onChange={(e) => setRequests(e.target.value)} inputMode="numeric" autoComplete="off" />
-      </label>
+      <p className="muted small">Tokens per calendar month. Leave a field empty for no budget of that kind.</p>
       <label>
         Tokens per bucket
-        <input value={tokens} onChange={(e) => setTokens(e.target.value)} inputMode="numeric" autoComplete="off" />
+        <input value={bucketTokens} onChange={(e) => setBucketTokens(e.target.value)} inputMode="numeric" autoComplete="off" />
       </label>
       <label>
         Tokens for all buckets of this client application together
@@ -281,8 +273,8 @@ function ClientKeys({ clientId }: { clientId: string }) {
         </button>
       </div>
       <p className="muted">
-        Keys of this application's users count against their bucket; the application's own keys count against its bucket named{' '}
-        <code>client</code>.
+        Keys of this application's users count against their bucket; the application's own keys count against the application's own
+        bucket.
       </p>
       <form
         className="filters"

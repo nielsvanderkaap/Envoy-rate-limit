@@ -54,7 +54,7 @@ tests {
   
   test("the backend gets no credentials, only the gateway headers", function () {
     expect(res.headers["x-backend-saw-authorization"]).to.equal("false");
-    expect(res.headers["x-backend-saw-bucket"]).to.equal("00000000-0000-0000-0000-00000000a001");
+    expect(res.headers["x-backend-saw-bucket"]).to.match(/^[0-9a-f]{32}$/);
   });
   
   test("rate limit headers", function () {
@@ -65,5 +65,5 @@ tests {
 
 docs {
   Streamed chat completion as alice. The fake backend echoes what it received in
-  `x-backend-saw-*` headers. Uses 50 tokens of the team-a budget.
+  `x-backend-saw-*` headers. Uses 50 tokens of alice's budget.
 }

@@ -5,7 +5,7 @@ meta {
 }
 
 post {
-  url: {{gatewayUrl}}/v1/api-keys
+  url: {{gatewayUrl}}/v1/admin/clients/{{clientId}}/api-keys
   body: json
   auth: bearer
 }
@@ -40,6 +40,8 @@ tests {
 }
 
 docs {
-  Needs an OAuth2 token. The key is only shown in this response; it's stored as
+  Users manage their own keys in the admin API, under their own client application
+  (`clientId`): an OAuth2 token with the user role, on a client application with
+  self-service. The key is only shown in this response; it's stored as
   `apiKey`, its ID as `apiKeyId`.
 }

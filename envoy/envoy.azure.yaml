@@ -180,33 +180,27 @@ static_resources:
               typed_per_filter_config:
                 envoy.filters.http.ratelimit:
                   "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimitPerRoute
-                  # All limits are per calendar month, at three levels; all must allow
-                  # a request. The descriptors are
-                  #   bucket=<bucket> model=<model or *> limit=<requests_month|tokens_month>
+                  # Monthly token budgets (calendar month), at three levels; all must allow
+                  # a request. Each is checked before the request goes upstream (0 hits)
+                  # and charged with usage.total_tokens when the stream completes. The
+                  # descriptors are
+                  #   bucket=<bucket> model=<model or *> limit=tokens_month
                   #   client_app=<client app> model=<model or *> limit=client_tokens_month
                   #   model=<model> limit=global_tokens_month
-                  # and each carries its monthly limit from ext_authz metadata as a limit
-                  # override (rl_limit.<slot>, unit MONTH). ext_authz only sets
-                  # rl_slot.<slot> for configured limits; without it the descriptor
-                  # isn't generated. The rate limit server keys its counter on the
-                  # descriptor + month.
+                  # and each carries its budget from ext_authz metadata as a limit override
+                  # (rl_limit.<slot>, unit MONTH). ext_authz only sets rl_slot.<slot> for
+                  # configured budgets; without it the descriptor isn't generated. The rate
+                  # limit server keys its counter on the descriptor + month.
                   rate_limits:
-                  # Requests: 1 hit, enforced before the request goes upstream.
+                  # Bucket tokens, check: 0 hits, passes while the counter is not over the budget.
                   - actions:
                     - &bucket { metadata: { descriptor_key: bucket, metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: bucket } ] } } }
                     - &model  { metadata: { descriptor_key: model,  metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: model } ] } } }
-                    - { metadata: { descriptor_key: limit, metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: rl_slot }, { key: requests_month } ] } } }
-                    limit: { dynamic_metadata: { metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: rl_limit }, { key: requests_month } ] } } }
-
-                  # Tokens, check: 0 hits, passes while the counter is not over the limit.
-                  - actions:
-                    - *bucket
-                    - *model
                     - &tokens_slot { metadata: { descriptor_key: limit, metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: rl_slot }, { key: tokens_month } ] } } }
                     limit: &tokens_limit { dynamic_metadata: { metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: rl_limit }, { key: tokens_month } ] } } }
                     hits_addend: { number: 0 }
 
-                  # Tokens, charge: when the stream completes, add usage.total_tokens from
+                  # Bucket tokens, charge: when the stream completes, add usage.total_tokens from
                   # the last SSE event to the same counter. Fire-and-forget.
                   - apply_on_stream_done: true
                     actions:
@@ -239,19 +233,9 @@ static_resources:
                     limit: *global_tokens_limit
                     hits_addend: { format: "%DYNAMIC_METADATA(llm.usage:total_tokens)%" }
               routes:
-              # Self-service API keys: OAuth2 with the user role, on client applications
-              # that allow self-service. No rate limit.
-              - match: { prefix: "/v1/api-keys" }
-                route: { cluster: llm_access_http, timeout: 5s }
-                typed_per_filter_config:
-                  envoy.filters.http.ext_authz:
-                    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
-                    check_settings:
-                      context_extensions: { route: keys }
-                  envoy.filters.http.ratelimit: &no_rate_limit
-                    "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimitPerRoute
-
-              # Admin API: OAuth2 with the admin role. No rate limit.
+              # Admin API: OAuth2 with the admin role; users with the user role may manage
+              # their own API keys of their own client application (checked by ext_authz).
+              # No rate limit.
               - match: { prefix: "/v1/admin/" }
                 route: { cluster: llm_access_http, timeout: 5s }
                 typed_per_filter_config:
@@ -259,7 +243,8 @@ static_resources:
                     "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
                     check_settings:
                       context_extensions: { route: admin }
-                  envoy.filters.http.ratelimit: *no_rate_limit
+                  envoy.filters.http.ratelimit: &no_rate_limit
+                    "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimitPerRoute
 
               # Who the caller is (subject, client application, roles), for the portal.
               # Any valid access token. No rate limit.
@@ -370,9 +355,7 @@ static_resources:
                     async_fetch: {}
                   payload_in_metadata: jwt_payload          # read by ext_authz
               rules:
-              # Key management, the admin API and /v1/me need a valid access token.
-              - match: { prefix: "/v1/api-keys" }
-                requires: { provider_name: idp }
+              # The admin API and /v1/me need a valid access token.
               - match: { prefix: "/v1/admin/" }
                 requires: { provider_name: idp }
               - match: { path: "/v1/me" }

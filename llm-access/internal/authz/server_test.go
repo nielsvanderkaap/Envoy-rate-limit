@@ -11,7 +11,6 @@ import (
 	authv3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
 	"google.golang.org/protobuf/types/known/structpb"
 
-	"example.com/llm-access/internal/limits"
 	"example.com/llm-access/internal/store"
 )
 
@@ -36,7 +35,15 @@ func jwtMetadata(t *testing.T, claims map[string]any) map[string]*structpb.Struc
 
 func checkRequest(t *testing.T, route string, claims map[string]any) *authv3.CheckRequest {
 	t.Helper()
-	attrs := &authv3.AttributeContext{ContextExtensions: map[string]string{"route": route}}
+	return checkPath(t, route, "", claims)
+}
+
+func checkPath(t *testing.T, route, path string, claims map[string]any) *authv3.CheckRequest {
+	t.Helper()
+	attrs := &authv3.AttributeContext{
+		ContextExtensions: map[string]string{"route": route},
+		Request:           &authv3.AttributeContext_Request{Http: &authv3.AttributeContext_HttpRequest{Path: path}},
+	}
 	if claims != nil {
 		attrs.MetadataContext = &corev3.Metadata{FilterMetadata: jwtMetadata(t, claims)}
 	}
@@ -174,20 +181,27 @@ func TestMeRoute(t *testing.T) {
 	}
 }
 
-func TestKeysRouteNeedsUserRole(t *testing.T) {
+func TestAdminRouteUserKeys(t *testing.T) {
 	s := testServer() // no store: these are refused before it is used
 	ctx := context.Background()
+	user := map[string]any{"sub": "u", "client_id": "c", "roles": []any{"Gateway.User"}}
 	for name, tc := range map[string]struct {
+		path   string
 		claims map[string]any
 		want   int
 	}{
-		"no token":        {nil, 401},
-		"no client":       {map[string]any{"sub": "u", "roles": []any{"Gateway.User"}}, 401},
-		"no user role":    {map[string]any{"sub": "u", "client_id": "c"}, 403},
-		"admin role only": {map[string]any{"sub": "u", "client_id": "c", "roles": []any{"Gateway.Admin"}}, 403},
+		"other path":        {"/v1/admin/models", user, 403},
+		"limits":            {"/v1/admin/clients/c/limits", user, 403},
+		"the client itself": {"/v1/admin/clients/c", user, 403},
+		"other client":      {"/v1/admin/clients/d/api-keys", user, 403},
+		"other client key":  {"/v1/admin/clients/d/api-keys/k1", user, 403},
+		"dot-dot":           {"/v1/admin/clients/c/api-keys/..", user, 403},
+		"no user role":      {"/v1/admin/clients/c/api-keys", map[string]any{"sub": "u", "client_id": "c"}, 403},
+		"no client":         {"/v1/admin/clients/c/api-keys", map[string]any{"sub": "u", "roles": []any{"Gateway.User"}}, 401},
+		"no token":          {"/v1/admin/clients/c/api-keys", nil, 401},
 	} {
 		t.Run(name, func(t *testing.T) {
-			res, err := s.Check(ctx, checkRequest(t, RouteKeys, tc.claims))
+			res, err := s.Check(ctx, checkPath(t, RouteAdmin, tc.path, tc.claims))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -195,6 +209,31 @@ func TestKeysRouteNeedsUserRole(t *testing.T) {
 				t.Fatalf("status = %d, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestKeysPathClient(t *testing.T) {
+	for path, want := range map[string]string{
+		"/v1/admin/clients/c/api-keys":           "c",
+		"/v1/admin/clients/c/api-keys?subject=x": "c",
+		"/v1/admin/clients/c/api-keys/k1":        "c",
+		"/v1/admin/clients/chat%2Dapp/api-keys":  "chat-app",
+		"/v1/admin/clients/c/api-keys/k1/x":      "",
+		"/v1/admin/clients/c/api-keys/":          "",
+		"/v1/admin/clients/c/limits":             "",
+		"/v1/admin/clients//api-keys":            "",
+		"/v1/admin/clients/../api-keys":          "",
+		"/v1/admin/clients/%2E%2E/api-keys":      "",
+		"/v1/admin/clients/a%2Fb/api-keys":       "",
+		"/v1/admin/clients/c/api-keys/%2e":       "",
+		"/v1/admin/clients/%zz/api-keys":         "",
+		"/v1/admin/clients/c/api-keys-other":     "",
+		"/x/v1/admin/clients/c/api-keys":         "",
+	} {
+		got, ok := keysPathClient(path)
+		if got != want || ok != (want != "") {
+			t.Errorf("%s: got %q, %v; want %q", path, got, ok, want)
+		}
 	}
 }
 
@@ -209,13 +248,13 @@ func TestLLMRouteNeedsCredentials(t *testing.T) {
 }
 
 func TestRateLimitMetadata(t *testing.T) {
+	global := uint64(1 << 40) // capped to uint32
 	slots, overrides := rateLimitMetadata(store.ModelAccess{
-		Bucket: []limits.Limit{{Kind: limits.Requests, Amount: 5}, {Kind: limits.Tokens, Amount: 1000}},
-		Client: []limits.Limit{{Kind: limits.Tokens, Amount: 5000}},
-		Global: []limits.Limit{{Kind: limits.Tokens, Amount: 1 << 40}}, // capped to uint32
+		Bucket: &store.Budget{Model: "gpt-4o", Tokens: 1000},
+		Client: &store.Budget{Model: "*", Tokens: 5000},
+		Global: &global,
 	})
 	wantSlots := map[string]any{
-		"requests_month":      "requests_month",
 		"tokens_month":        "tokens_month",
 		"client_tokens_month": "client_tokens_month",
 		"global_tokens_month": "global_tokens_month",
@@ -223,16 +262,14 @@ func TestRateLimitMetadata(t *testing.T) {
 	if !reflect.DeepEqual(slots, wantSlots) {
 		t.Fatalf("slots = %v", slots)
 	}
-	for slot, n := range map[string]float64{
-		"requests_month": 5, "tokens_month": 1000, "client_tokens_month": 5000, "global_tokens_month": 4294967295,
-	} {
+	for slot, n := range map[string]float64{"tokens_month": 1000, "client_tokens_month": 5000, "global_tokens_month": 4294967295} {
 		o := overrides[slot].(map[string]any)
 		if o["requests_per_unit"] != n || o["unit"] != "MONTH" {
 			t.Errorf("%s: %v", slot, o)
 		}
 	}
 
-	// No limits: no slots, so Envoy generates no descriptors.
+	// No budgets: no slots, so Envoy generates no descriptors.
 	slots, overrides = rateLimitMetadata(store.ModelAccess{})
 	if len(slots) != 0 || len(overrides) != 0 {
 		t.Fatalf("expected no slots: %v %v", slots, overrides)

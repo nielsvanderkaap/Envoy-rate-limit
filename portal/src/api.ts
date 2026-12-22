@@ -1,4 +1,4 @@
-// Client for the gateway's management API: /v1/me, /v1/api-keys and /v1/admin/...
+// Client for the gateway's management API: /v1/me and /v1/admin/...
 // nginx serves the portal and proxies these paths to Envoy on the same origin, so
 // there is no CORS, and no cookie is ever sent: the access token goes in the
 // Authorization header. Envoy and llm-access enforce every permission; the portal
@@ -29,15 +29,13 @@ export interface ClientApp {
   created_at: string
 }
 
-export interface Amounts {
-  requests?: number
-  tokens?: number
-}
-
+/** Monthly token budgets of a client application for one model, or for "*". */
 export interface ModelLimits {
   model: string
-  bucket?: Amounts
-  client?: Amounts
+  /** Per bucket: each user's, and the application's own keys. */
+  bucket_tokens?: number
+  /** All buckets of the application together. */
+  client_tokens?: number
 }
 
 export interface APIKey {
@@ -45,7 +43,6 @@ export interface APIKey {
   name: string
   prefix: string
   client_app_id: string
-  bucket_id: string
   subject?: string
   created_by: string
   created_at: string
@@ -107,14 +104,16 @@ export function createApi(token: TokenSource) {
     return data as T
   }
   const list = async <T>(path: string) => (await request<{ data: T[] }>('GET', path)).data
+  const keysPath = (client: string) => `/v1/admin/clients/${seg(client)}/api-keys`
 
   return {
     me: () => request<Me>('GET', '/v1/me'),
 
-    // Self-service: the caller's own keys.
-    myKeys: () => list<APIKey>('/v1/api-keys'),
-    createMyKey: (k: NewKey) => request<CreatedKey>('POST', '/v1/api-keys', k),
-    revokeMyKey: (id: string) => request<void>('DELETE', `/v1/api-keys/${seg(id)}`),
+    // The caller's own keys, in the client application of their token. A user may
+    // only use these; the subject also keeps an administrator to their own keys.
+    myKeys: (me: Me) => list<APIKey>(`${keysPath(me.client_app)}?subject=${encodeURIComponent(me.subject)}`),
+    createMyKey: (me: Me, k: NewKey) => request<CreatedKey>('POST', keysPath(me.client_app), { ...k, subject: me.subject }),
+    revokeMyKey: (me: Me, id: string) => request<void>('DELETE', `${keysPath(me.client_app)}/${seg(id)}`),
 
     // Admin: models.
     models: () => list<Model>('/v1/admin/models'),
@@ -139,12 +138,10 @@ export function createApi(token: TokenSource) {
       if (f.subject) q.set('subject', f.subject)
       if (f.clientOnly) q.set('type', 'client')
       const qs = q.size ? `?${q}` : ''
-      return list<APIKey>(`/v1/admin/clients/${seg(client)}/api-keys${qs}`)
+      return list<APIKey>(`${keysPath(client)}${qs}`)
     },
-    createClientKey: (client: string, k: NewKey & { subject?: string }) =>
-      request<CreatedKey>('POST', `/v1/admin/clients/${seg(client)}/api-keys`, k),
-    revokeClientKey: (client: string, id: string) =>
-      request<void>('DELETE', `/v1/admin/clients/${seg(client)}/api-keys/${seg(id)}`),
+    createClientKey: (client: string, k: NewKey & { subject?: string }) => request<CreatedKey>('POST', keysPath(client), k),
+    revokeClientKey: (client: string, id: string) => request<void>('DELETE', `${keysPath(client)}/${seg(id)}`),
   }
 }
 
