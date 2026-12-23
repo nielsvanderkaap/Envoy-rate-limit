@@ -1,7 +1,7 @@
 // Package admin is the management API (/v1/admin/...): models with their global
 // limits, client applications with their limits, and API keys. Administrators may
 // use all of it. Users with the user role may manage their own API keys, and only
-// those, in their own client application when it allows self-service
+// those, in any client application that allows self-service
 // (/v1/admin/clients/{client}/api-keys). It runs behind Envoy: ext_authz has
 // already checked the caller and set the x-gw-* headers, so the service must only
 // be reachable through Envoy. Changes reach ext_authz within ACCESS_CACHE_TTL.
@@ -40,7 +40,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 		"PUT /v1/admin/clients/{client}/limits/{model...}":    h.putLimits,
 		"DELETE /v1/admin/clients/{client}/limits/{model...}": h.deleteLimits,
 	} {
-		mux.Handle(pattern, authorized(fn, false))
+		mux.Handle(pattern, h.authorized(fn, false))
 	}
 	// Users may manage their own keys here too (see ownKeys).
 	for pattern, fn := range map[string]http.HandlerFunc{
@@ -48,15 +48,15 @@ func (h *Handler) Register(mux *http.ServeMux) {
 		"POST /v1/admin/clients/{client}/api-keys":        h.createKey,
 		"DELETE /v1/admin/clients/{client}/api-keys/{id}": h.revokeKey,
 	} {
-		mux.Handle(pattern, authorized(fn, true))
+		mux.Handle(pattern, h.authorized(fn, true))
 	}
 }
 
 // authorized checks the headers ext_authz set (defence in depth: ext_authz already
 // refused everyone else) and logs every change with the caller's sub. Administrators
-// may call everything; with users set, so may users of the client application in
-// the path.
-func authorized(next http.HandlerFunc, users bool) http.Handler {
+// may call everything; with users set, so may users, when the client application
+// in the path allows self-service.
+func (h *Handler) authorized(next http.HandlerFunc, users bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get(authz.HeaderMethod) != authz.MethodOAuth2 || r.Header.Get(authz.HeaderSubject) == "" {
 			httpapi.WriteError(w, http.StatusUnauthorized, "the admin API requires an OAuth2 access token")
@@ -67,8 +67,13 @@ func authorized(next http.HandlerFunc, users bool) http.Handler {
 				httpapi.WriteError(w, http.StatusForbidden, "the admin API requires the admin role")
 				return
 			}
-			if r.PathValue("client") != r.Header.Get(authz.HeaderClientApp) {
-				httpapi.WriteError(w, http.StatusForbidden, "users can only manage the API keys of their own client application")
+			app, err := h.Store.ClientApp(r.Context(), r.PathValue("client"))
+			switch {
+			case errors.Is(err, store.ErrNotFound) || (err == nil && !app.SelfService):
+				httpapi.WriteError(w, http.StatusForbidden, "users can only manage API keys in client applications that allow self-service")
+				return
+			case err != nil:
+				respond(w, "read the client application", 0, nil, err)
 				return
 			}
 		}

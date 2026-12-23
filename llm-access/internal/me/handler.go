@@ -9,6 +9,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 
 	"example.com/llm-access/internal/authz"
@@ -31,16 +32,25 @@ type Response struct {
 	// admin and/or user: the gateway roles the access token carries.
 	Roles []string `json:"roles"`
 	// The token's client application is registered and lets its users manage their
-	// own API keys. With the user role, the caller may then manage their own keys
-	// at /v1/admin/clients/{client_app}/api-keys.
+	// own API keys.
 	SelfService bool `json:"self_service"`
+	// With the user role: the client applications in which the caller may manage
+	// their own API keys, at /v1/admin/clients/{id}/api-keys. Empty without it.
+	SelfServiceClients []ClientRef `json:"self_service_clients"`
+}
+
+// ClientRef names a client application.
+type ClientRef struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
 }
 
 func (h *Handler) get(w http.ResponseWriter, r *http.Request) {
 	res := Response{
-		Subject:   r.Header.Get(authz.HeaderSubject),
-		ClientApp: r.Header.Get(authz.HeaderClientApp),
-		Roles:     []string{},
+		Subject:            r.Header.Get(authz.HeaderSubject),
+		ClientApp:          r.Header.Get(authz.HeaderClientApp),
+		Roles:              []string{},
+		SelfServiceClients: []ClientRef{},
 	}
 	if r.Header.Get(authz.HeaderMethod) != authz.MethodOAuth2 || res.Subject == "" {
 		httpapi.WriteError(w, http.StatusUnauthorized, "/v1/me requires an OAuth2 access token")
@@ -61,6 +71,17 @@ func (h *Handler) get(w http.ResponseWriter, r *http.Request) {
 			return
 		default:
 			res.SelfService = app.SelfService
+		}
+	}
+	if slices.Contains(res.Roles, authz.RoleUser) {
+		apps, err := h.Store.SelfServiceClientApps(r.Context())
+		if err != nil {
+			log.Printf("me: %v", err)
+			httpapi.WriteError(w, http.StatusInternalServerError, "could not read the client applications")
+			return
+		}
+		for _, a := range apps {
+			res.SelfServiceClients = append(res.SelfServiceClients, ClientRef{ID: a.ID, Name: a.Name})
 		}
 	}
 	w.Header().Set("Cache-Control", "no-store")

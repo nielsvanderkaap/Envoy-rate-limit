@@ -123,13 +123,15 @@ check 204 "$code" "alice revokes her key"
 sleep 2.5   # CACHE_TTL in the test stack
 chat 401 "revoked key is rejected"        gpt-4.1 1 -H "authorization: Bearer $KEY"
 
-echo "== Users: only their own keys, in their own client application"
+echo "== Users: only their own keys, in client applications that allow self-service"
 req POST $KEYS "$CAROL" '{"name":"x"}'
 check 403 "$CODE" "carol has no user role"
 req POST /v1/admin/clients/batch-app/api-keys "$(token batch-app svc-1 '&roles=Gateway.User')" '{"name":"x"}'
 check 403 "$CODE" "batch-app does not allow self-service"
 req GET /v1/admin/clients/batch-app/api-keys "$ALICE"
-check 403 "$CODE" "alice can't see another client application's keys"
+check 403 "$CODE" "alice can't use batch-app's keys (no self-service)"
+req GET /v1/admin/clients/nope/api-keys "$ALICE"
+check 403 "$CODE" "...nor an unregistered client application's"
 req GET /v1/admin/clients/chat-app "$ALICE"
 check 403 "$CODE" "...nor the client application itself"
 req GET /v1/admin/models "$ALICE"
@@ -144,6 +146,26 @@ req POST $KEYS "$ALICE" '{"name":"x","subject":"alice","extra":1}'
 check 400 "$CODE" "unknown fields are refused"
 req GET "$KEYS?subject=alice" "$ALICE"
 check 200 "$CODE" "alice may name herself as the subject"
+
+echo "== Users: a key for another client application, picked in the portal"
+# Signed in to the portal, alice creates a key for chat-app: sub is the same user
+# in every client application, so it counts against her own bucket in chat-app.
+ALICE_PORTAL=$(token gateway-portal alice '&roles=Gateway.User')
+req POST $KEYS "$ALICE_PORTAL" '{"name":"from the portal","expires_in_days":7}'
+check 201 "$CODE" "alice creates a chat-app key with her portal token"
+has yes '"client_app_id":"chat-app","subject":"alice","created_by":"alice"' "...for herself, in chat-app"
+PORTAL_KEY=$(field key)
+PORTAL_KEY_ID=$(field id)
+chat 200 "the key calls a model as chat-app"  gpt-4.1 5 -H "authorization: Bearer $PORTAL_KEY"
+check "$ALICE_BUCKET" "$(hdr x-backend-saw-bucket)" "...counted against alice's chat-app bucket"
+req GET $KEYS "$ALICE"
+has yes "$PORTAL_KEY_ID" "alice sees it when signed in to chat-app too"
+req GET $KEYS "$(token gateway-portal bob '&roles=Gateway.User')"
+has no "$PORTAL_KEY_ID" "bob doesn't see it"
+req POST /v1/admin/clients/batch-app/api-keys "$ALICE_PORTAL" '{"name":"x"}'
+check 403 "$CODE" "not in batch-app (no self-service)"
+req DELETE "$KEYS/$PORTAL_KEY_ID" "$ALICE_PORTAL"
+check 204 "$CODE" "alice revokes it from the portal"
 
 echo "== Admin API: access"
 req GET /v1/admin/models ""
@@ -298,8 +320,10 @@ check 401 "$CODE" "/v1/me with an API key"
 req GET /v1/me "$CAROL"
 check 200 "$CODE" "/v1/me without roles"
 has yes '"roles":[]' "...no roles"
+has yes '"self_service_clients":[]' "...and no client applications to pick"
 req GET /v1/me "$ALICE"
 has yes '"subject":"alice","client_app":"chat-app","roles":["user"],"self_service":true' "alice: user role, chat-app allows self-service"
+has yes '"self_service_clients":[{"id":"chat-app","name":"Chat application"},{"id":"gateway-portal","name":"Gateway portal"}]' "...the client applications she may pick, not batch-app"
 req GET /v1/me "$ADMIN"
 has yes '"roles":["admin"],"self_service":false' "admin: admin role, unregistered client"
 req GET /v1/me "$(token batch-app svc-1 '&roles=Gateway.User')"

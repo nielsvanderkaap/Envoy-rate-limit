@@ -211,6 +211,13 @@ func (s *Store) ClientApps(ctx context.Context) ([]ClientApp, error) {
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[ClientApp])
 }
 
+// SelfServiceClientApps returns the client applications whose users may manage their
+// own API keys, by name.
+func (s *Store) SelfServiceClientApps(ctx context.Context) ([]ClientApp, error) {
+	rows, _ := s.pool.Query(ctx, `select `+clientColumns+` from client_applications where self_service order by name, id`)
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[ClientApp])
+}
+
 func (s *Store) ClientApp(ctx context.Context, id string) (ClientApp, error) {
 	rows, _ := s.pool.Query(ctx, `select `+clientColumns+` from client_applications where id = $1`, id)
 	return collectOne(rows, pgx.RowToStructByPos[ClientApp])

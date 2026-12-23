@@ -60,7 +60,7 @@ const (
 // API keys have no roles.
 const (
 	RoleAdmin = "admin" // the admin API
-	RoleUser  = "user"  // their own API keys in the admin API, on client applications that allow it
+	RoleUser  = "user"  // their own API keys in the admin API, in any client application that allows it
 )
 
 // Routes, from the ext_authz context extension "route" in envoy.yaml. Any other
@@ -191,8 +191,10 @@ func (a allowed) response() (*authv3.CheckResponse, error) {
 
 // checkAdmin: the admin API needs an OAuth2 token with the admin role. The token's
 // client application doesn't have to be registered. Without the admin role, the
-// user role allows the API keys of the token's own client application, when it
-// allows self-service; llm-access limits those requests to the user's own keys.
+// user role allows the API keys of any registered client application that allows
+// self-service, whatever the token's client application: sub identifies the user
+// in every client application. llm-access limits those requests to the user's own
+// keys.
 func (s *Server) checkAdmin(ctx context.Context, md map[string]*structpb.Struct, path string) (allowed, error) {
 	id, ok := s.jwtIdentity(md)
 	if !ok {
@@ -213,20 +215,15 @@ func (s *Server) checkAdmin(ctx context.Context, md map[string]*structpb.Struct,
 	if !keys || !slices.Contains(id.roles, RoleUser) {
 		return allowed{}, deny(403, "permission_error", "the admin API requires the %s role", s.cfg.AdminRole)
 	}
-	if id.clientID == "" {
-		return allowed{}, deny(401, "authentication_error", "the access token has no client id claim")
-	}
-	if client != id.clientID {
-		return allowed{}, deny(403, "permission_error", "users can only manage the API keys of their own client application (%q)", id.clientID)
-	}
-	app, err := s.store.ClientApp(ctx, id.clientID)
+	// Read on every request, not cached, so switching self-service off takes effect at once.
+	app, err := s.store.ClientApp(ctx, client)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
-		return allowed{}, deny(403, "permission_error", "client application %q is not registered", id.clientID)
+		return allowed{}, deny(403, "permission_error", "client application %q is not registered", client)
 	case err != nil:
 		return allowed{}, err
 	case !app.SelfService:
-		return allowed{}, deny(403, "permission_error", "client application %q does not allow self-service API key management", id.clientID)
+		return allowed{}, deny(403, "permission_error", "client application %q does not allow self-service API key management", client)
 	}
 	return a, nil
 }

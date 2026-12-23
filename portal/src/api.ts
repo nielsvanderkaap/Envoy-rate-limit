@@ -11,6 +11,13 @@ export interface Me {
   roles: string[]
   /** The portal's client application lets its users manage their own API keys. */
   self_service: boolean
+  /** With the user role: the client applications in which they may manage their own API keys. */
+  self_service_clients: ClientRef[]
+}
+
+export interface ClientRef {
+  id: string
+  name: string
 }
 
 export interface Model {
@@ -109,11 +116,12 @@ export function createApi(token: TokenSource) {
   return {
     me: () => request<Me>('GET', '/v1/me'),
 
-    // The caller's own keys, in the client application of their token. A user may
-    // only use these; the subject also keeps an administrator to their own keys.
-    myKeys: (me: Me) => list<APIKey>(`${keysPath(me.client_app)}?subject=${encodeURIComponent(me.subject)}`),
-    createMyKey: (me: Me, k: NewKey) => request<CreatedKey>('POST', keysPath(me.client_app), { ...k, subject: me.subject }),
-    revokeMyKey: (me: Me, id: string) => request<void>('DELETE', `${keysPath(me.client_app)}/${seg(id)}`),
+    // The caller's own keys in a client application that allows self-service (one of
+    // me.self_service_clients). A user may only use these; the subject also keeps an
+    // administrator to their own keys.
+    myKeys: (me: Me, client: string) => list<APIKey>(`${keysPath(client)}?subject=${encodeURIComponent(me.subject)}`),
+    createMyKey: (me: Me, client: string, k: NewKey) => request<CreatedKey>('POST', keysPath(client), { ...k, subject: me.subject }),
+    revokeMyKey: (client: string, id: string) => request<void>('DELETE', `${keysPath(client)}/${seg(id)}`),
 
     // Admin: models.
     models: () => list<Model>('/v1/admin/models'),

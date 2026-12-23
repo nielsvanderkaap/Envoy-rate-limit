@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { APIKey, CreatedKey, NewKey } from '../api'
+import type { APIKey, ClientRef, CreatedKey, NewKey } from '../api'
 import { fmtDate, keyStatus } from '../format'
 import { Badge, ConfirmDialog, Dialog, FormDialog } from './ui'
 
@@ -9,12 +9,15 @@ const statusBadge = { active: 'ok', expired: 'warn', revoked: 'off' } as const
 export function KeyTable({
   keys,
   showOwner,
+  clients,
   showInactive,
   ownSubject,
   onRevoke,
 }: {
   keys: APIKey[]
   showOwner?: boolean
+  /** Shows each key's client application, by these names. */
+  clients?: ClientRef[]
   showInactive: boolean
   /** The signed-in user: keys created by someone else are marked. */
   ownSubject?: string
@@ -29,6 +32,7 @@ export function KeyTable({
           <tr>
             <th>Name</th>
             <th>Key</th>
+            {clients && <th>Client application</th>}
             {showOwner && <th>Belongs to</th>}
             <th>Created</th>
             <th>Expires</th>
@@ -48,6 +52,14 @@ export function KeyTable({
                 <td>
                   <code>{k.prefix}…</code>
                 </td>
+                {clients && (
+                  <td>
+                    {clients.find((c) => c.id === k.client_app_id)?.name ?? k.client_app_id}
+                    <div className="muted small">
+                      <code>{k.client_app_id}</code>
+                    </div>
+                  </td>
+                )}
                 {showOwner && <td>{k.subject ? <code>{k.subject}</code> : <Badge kind="info">client application</Badge>}</td>}
                 <td>
                   {fmtDate(k.created_at)}
@@ -84,23 +96,34 @@ const expiryChoices = [
   { days: 0, label: 'Never' },
 ]
 
+/** A new key, with the client application picked in the dialog when it offered a choice. */
+export type KeyToCreate = NewKey & { subject?: string; client?: string }
+
 /**
  * Creates a key. With forClient, an administrator picks a user (subject) or the
- * client application. Render it only while it is open.
+ * client application. With clients, the user picks the client application the key
+ * is for, defaultClient first. Render it only while it is open.
  */
 export function CreateKeyDialog({
   forClient,
+  clients,
+  defaultClient,
   onCreate,
   onClose,
 }: {
   forClient?: boolean
-  onCreate: (k: NewKey & { subject?: string }) => Promise<void>
+  clients?: ClientRef[]
+  defaultClient?: string
+  onCreate: (k: KeyToCreate) => Promise<void>
   onClose: () => void
 }) {
   const [name, setName] = useState('')
   const [days, setDays] = useState(90)
   const [owner, setOwner] = useState<'user' | 'client'>('user')
   const [subject, setSubject] = useState('')
+  const [client, setClient] = useState(() =>
+    clients?.some((c) => c.id === defaultClient) ? defaultClient! : (clients?.[0]?.id ?? ''),
+  )
 
   return (
     <FormDialog
@@ -110,7 +133,11 @@ export function CreateKeyDialog({
       onSubmit={async () => {
         const n = name.trim()
         if (n === '' || n.length > 100) throw new Error('Name is required (at most 100 characters).')
-        const k: NewKey & { subject?: string } = { name: n, expires_in_days: days }
+        const k: KeyToCreate = { name: n, expires_in_days: days }
+        if (clients) {
+          if (!clients.some((c) => c.id === client)) throw new Error('Choose a client application.')
+          k.client = client
+        }
         if (forClient && owner === 'user') {
           const s = subject.trim()
           if (s === '' || s.length > 200) throw new Error('Enter the user (sub claim), at most 200 characters.')
@@ -119,6 +146,19 @@ export function CreateKeyDialog({
         await onCreate(k)
       }}
     >
+      {clients && (
+        <label>
+          Client application
+          <select value={client} onChange={(e) => setClient(e.target.value)} required>
+            {clients.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name === c.id ? c.id : `${c.name} (${c.id})`}
+              </option>
+            ))}
+          </select>
+          <span className="muted small">Calls with the key count against your own budget in this client application.</span>
+        </label>
+      )}
       <label>
         Name
         <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} required placeholder="e.g. laptop" autoComplete="off" />
@@ -165,6 +205,9 @@ export function KeyRevealDialog({ created, onClose }: { created: CreatedKey; onC
       <p>
         Copy the key <strong>{created.name}</strong> now and store it somewhere safe, such as a password manager.{' '}
         <strong>It is shown only once</strong>: the gateway keeps only a hash of it.
+      </p>
+      <p className="muted small">
+        Client application: <code>{created.client_app_id}</code>
       </p>
       <div className="key-reveal">
         <input ref={input} readOnly value={created.key} aria-label="API key" spellCheck={false} autoComplete="off" onFocus={(e) => e.target.select()} />

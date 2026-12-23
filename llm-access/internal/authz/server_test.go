@@ -182,7 +182,10 @@ func TestMeRoute(t *testing.T) {
 }
 
 func TestAdminRouteUserKeys(t *testing.T) {
-	s := testServer() // no store: these are refused before it is used
+	// No store: these are refused before it is used. Which client applications allow
+	// self-service (any of them, not only the token's) is checked in the store: see
+	// e2e.sh.
+	s := testServer()
 	ctx := context.Background()
 	user := map[string]any{"sub": "u", "client_id": "c", "roles": []any{"Gateway.User"}}
 	for name, tc := range map[string]struct {
@@ -193,11 +196,10 @@ func TestAdminRouteUserKeys(t *testing.T) {
 		"other path":        {"/v1/admin/models", user, 403},
 		"limits":            {"/v1/admin/clients/c/limits", user, 403},
 		"the client itself": {"/v1/admin/clients/c", user, 403},
-		"other client":      {"/v1/admin/clients/d/api-keys", user, 403},
-		"other client key":  {"/v1/admin/clients/d/api-keys/k1", user, 403},
+		"other client":      {"/v1/admin/clients/d", user, 403},
 		"dot-dot":           {"/v1/admin/clients/c/api-keys/..", user, 403},
 		"no user role":      {"/v1/admin/clients/c/api-keys", map[string]any{"sub": "u", "client_id": "c"}, 403},
-		"no client":         {"/v1/admin/clients/c/api-keys", map[string]any{"sub": "u", "roles": []any{"Gateway.User"}}, 401},
+		"no sub":            {"/v1/admin/clients/c/api-keys", map[string]any{"client_id": "c", "roles": []any{"Gateway.User"}}, 401},
 		"no token":          {"/v1/admin/clients/c/api-keys", nil, 401},
 	} {
 		t.Run(name, func(t *testing.T) {

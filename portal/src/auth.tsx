@@ -57,7 +57,7 @@ export interface Session {
   /** Display name from the ID token. */
   name: string
   isAdmin: boolean
-  /** May manage their own API keys: the user role, on a client app with self-service. */
+  /** May manage their own API keys: the user role, and at least one client app with self-service. */
   canManageOwnKeys: boolean
   /** The access token expired and couldn't be renewed. */
   expired: boolean
@@ -185,7 +185,7 @@ export function AuthProvider({ config, children }: { config: PortalConfig; child
     api,
     name: String(user.profile.name ?? user.profile.preferred_username ?? me.subject),
     isAdmin: me.roles.includes('admin'),
-    canManageOwnKeys: me.roles.includes('user') && me.self_service,
+    canManageOwnKeys: me.roles.includes('user') && me.self_service_clients.length > 0,
     expired,
     signIn,
     signOut,

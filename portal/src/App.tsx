@@ -63,17 +63,17 @@ function Home() {
   const { me, isAdmin, canManageOwnKeys } = useSession()
   if (canManageOwnKeys) return <Navigate to="/keys" replace />
   if (isAdmin) return <Navigate to="/admin/models" replace />
-  return <NoAccess roles={me.roles} selfService={me.self_service} clientApp={me.client_app} />
+  return <NoAccess roles={me.roles} />
 }
 
-function NoAccess({ roles, selfService, clientApp }: { roles: string[]; selfService: boolean; clientApp: string }) {
+function NoAccess({ roles }: { roles: string[] }) {
   return (
     <section>
       <h1>Nothing to manage yet</h1>
-      {roles.includes('user') && !selfService ? (
+      {roles.includes('user') ? (
         <p>
-          You have the user role, but the portal's client application <code>{clientApp}</code> doesn't allow self-service API keys. Ask an
-          administrator to allow it.
+          You have the user role, but no client application allows self-service API keys yet. Ask an administrator to allow it for the
+          client application you need.
         </p>
       ) : (
         <p>
@@ -92,5 +92,5 @@ function RequireAdmin({ children }: { children: ReactNode }) {
 
 function RequireOwnKeys({ children }: { children: ReactNode }) {
   const { me, canManageOwnKeys } = useSession()
-  return canManageOwnKeys ? children : <NoAccess roles={me.roles} selfService={me.self_service} clientApp={me.client_app} />
+  return canManageOwnKeys ? children : <NoAccess roles={me.roles} />
 }

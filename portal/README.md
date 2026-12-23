@@ -22,12 +22,14 @@ browser ──► identity provider: sign-in (redirect), discovery and token end
 
 ## Which API keys a user manages
 
-The portal is a client application like any other: its access tokens carry its own client ID (`client_id` locally, `azp` on Entra ID). So a key a user creates in the portal belongs to **their bucket in the portal's client application**, and counts against the limits configured for it.
+When users create a key, they pick the client application it is for: any registered client application with `self_service: true` (the `self_service_clients` of `GET /v1/me`). The key belongs to **their bucket in that client application** and counts against the limits configured for it, the same bucket as their own sign-ins to it: `sub` identifies the user in every client application. **My API keys** lists their keys in all of those client applications.
 
-That follows from how Entra ID works: `sub` is unique per user *and* application, so the portal can't create a key in another client application's bucket for the same user. To make keys from the portal useful:
+To let users create keys for a client application:
 
-1. Register the portal's client ID as a client application with `self_service: true` (in the portal: **Client applications → Add**, or `PUT /v1/admin/clients/<id>`).
+1. Set `self_service: true` on it (in the portal: **Client applications → Edit**, or `PUT /v1/admin/clients/<id>`).
 2. Give it limits for the models its users' keys may call, for example `*` with a token budget per bucket.
+
+The portal's own client ID (`client_id` locally, `azp` on Entra ID) only needs to be registered with `self_service` if users should also be able to pick the portal itself.
 
 Administrators can still create keys in any client application, for a user (by `sub`) or for the application itself.
 
@@ -88,7 +90,7 @@ Elsewhere, by hand:
 1. **App registration for the portal** in the gateway's tenant: platform **Single-page application**, redirect URIs `https://<portal>/callback` and `https://<portal>/signed-out`. Under **API permissions**, add the gateway's delegated scope `Gateway.Access` (and `openid`, `profile`, `offline_access`) and grant admin consent.
 2. **Roles:** assign `Gateway.User` and `Gateway.Admin` to users or groups in the **gateway's** enterprise application (not the portal's): they belong in the access token for the gateway.
 3. **Container app** from this image, with external ingress on port 8080 and the settings above (`PORTAL_API_UPSTREAM` is the Envoy app's URL). It needs no identity, secrets or registry access beyond pulling its image.
-4. **Register the portal's application ID** as a client application with self-service and limits (see *Which API keys a user manages*). An administrator can do that in the portal itself: the admin pages don't need the portal to be registered.
+4. **Allow self-service** on the client applications users should create keys for, and give them limits (see *Which API keys a user manages*). An administrator can do that in the portal itself: the admin pages don't need the portal to be registered.
 
 ## Files
 

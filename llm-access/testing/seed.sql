@@ -6,8 +6,8 @@ insert into client_applications (id, name, self_service) values
     ('chat-app',  'Chat application', true),
     ('batch-app', 'Batch summariser', false);
 
--- The portal (portal/): its users manage their own API keys there, which count
--- against their bucket in gateway-portal.
+-- The portal (portal/). Its users manage their own API keys there, for any
+-- client application with self-service: gateway-portal itself or chat-app.
 insert into client_applications (id, name, self_service) values
     ('gateway-portal', 'Gateway portal', true);
 
