@@ -57,7 +57,7 @@ Environment variables of the container, checked at startup by [`nginx/16-portal-
 |---|---|---|
 | `PORTAL_OIDC_AUTHORITY` | `https://login.microsoftonline.com/<tenant>/v2.0` | OpenID Connect issuer URL, as the browser reaches it. `https`; `http` only for `localhost`. Its origin goes into the CSP's `connect-src`. |
 | `PORTAL_OIDC_CLIENT_ID` | `<portal app id>` | The portal's client ID at the identity provider. |
-| `PORTAL_OIDC_SCOPE` | `openid profile offline_access api://<tenant>/<gateway>/Gateway.Access` | `offline_access` gives refresh tokens; the last scope is the gateway API's, so the access token's audience is the gateway. |
+| `PORTAL_OIDC_SCOPE` | `openid profile offline_access <gateway app id>/Gateway.Access` | `offline_access` gives refresh tokens; the last scope is the gateway API's, so the access token's audience is the gateway. |
 | `PORTAL_API_UPSTREAM` | `https://<envoy fqdn>` | The gateway (Envoy): `http(s)://host[:port]`, no path. An `https` upstream's certificate is verified. |
 | `PORTAL_CSP_CONNECT_EXTRA` | `https://login.example.com` | Optional: more origins, space-separated, if the identity provider's token endpoint is on another origin than the issuer. |
 

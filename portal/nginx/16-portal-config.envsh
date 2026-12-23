@@ -5,7 +5,7 @@
 #
 #   PORTAL_OIDC_AUTHORITY      OpenID Connect issuer URL (https; http only for localhost)
 #   PORTAL_OIDC_CLIENT_ID      the portal's client ID at the identity provider
-#   PORTAL_OIDC_SCOPE          e.g. "openid profile offline_access api://<gateway>/Gateway.Access"
+#   PORTAL_OIDC_SCOPE          e.g. "openid profile offline_access <gateway app id>/Gateway.Access"
 #   PORTAL_API_UPSTREAM        the gateway (Envoy): http(s)://host[:port], no path
 #   PORTAL_CSP_CONNECT_EXTRA   optional: more origins the browser may call, space-separated,
 #                              when the IdP's token endpoint is on another origin

@@ -29,7 +29,7 @@ resource app 'Microsoft.Graph/applications@v1.0' = {
   uniqueName: uniqueName
   displayName: displayName
   signInAudience: 'AzureADMyOrg'
-  identifierUris: ['api://${tenant().tenantId}/${uniqueName}']
+  identifierUris: []
   api: {
     // v2.0 tokens: issuer https://login.microsoftonline.com/<tenant>/v2.0, audience
     // the app ID, client in azp. Envoy and llm-access expect these.
@@ -89,8 +89,11 @@ resource servicePrincipal 'Microsoft.Graph/servicePrincipals@v1.0' = {
 @description('Application (client) ID: the audience of the access tokens.')
 output appId string = app.appId
 
-@description('Application ID URI, for scopes such as <uri>/.default.')
-output identifierUri string = app.identifierUris[0]
+// No application ID URI: clients use the app ID itself in scopes (<appId>/.default),
+// which the v2.0 endpoint accepts. A URI with the app ID (api://<appId>) can't be set
+// here, as a resource can't reference its own appId.
+@description('Application ID URI, for scopes such as <uri>/.default; empty when the app has none (use the app ID).')
+output identifierUri string = empty(app.identifierUris) ? '' : app.identifierUris[0]
 
 @description('Value of the delegated scope, for scopes such as <uri>/Gateway.Access.')
 output scope string = scopeValue
