@@ -3,28 +3,21 @@ meta {
   seq: 7
 }
 
-script:pre-request {
-  // Only for the azure environment: skipped in a local run.
-  if (bru.getEnvName() !== "azure") {
-    bru.runner.skipRequest();
-  }
-}
-
 docs {
   Requests against the Azure deployment (infra/). Select the **azure** environment and
   run this folder in order:
-
+  
   ```sh
   cd bruno
   npx @usebruno/cli run "07 Azure" --env azure      # these requests
   npx @usebruno/cli run "07 Azure" -r --env azure   # and every model (Models)
   ```
-
+  
   The environment file `environments/azure.bru` is not in git (it holds a client
   secret). Create it with these variables; the first three are outputs of the
   `llmgw-<env>` deployment (`az deployment group show -g <rg> -n llmgw-<env>
   --query properties.outputs`):
-
+  
   ```
   vars {
     gatewayUrl: <gatewayUrl output>
@@ -36,7 +29,7 @@ docs {
     model: gpt-5.4-mini
   }
   ```
-
+  
   The client is an app registration with a client secret; the gateway has no
   application permission, so the client credentials token has no roles (see
   infra/README.md, Identity). Its token has the client in `azp`; llm-access needs
