@@ -19,7 +19,9 @@
 #   APP_ROLE_OBJECT_ID  object (principal) ID of llm-access's identity
 #   APP_ROLE_TYPE       service (managed identity) | user | group; default service
 #   PORTAL_CLIENT_ID    optional: the portal's application ID, registered as a client
-#                       application with self-service API keys if it isn't yet
+#                       application if it isn't yet
+#   SEED_MODELS, SEED_CLIENTS  optional JSON: models and client applications to
+#                       register if they aren't yet (init.d/60-seed.sh)
 #   AZURE_CLIENT_ID     only for a user-assigned identity instead (not used by infra/)
 set -eu
 

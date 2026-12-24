@@ -17,7 +17,8 @@
 # Needs: Azure CLI (signed in, with the containerapp extension), Bicep 0.38 or later
 # (az bicep upgrade), Docker. Parameters come from infra/main.bicepparam, which
 # reads environment variables: LLMGW_ENV, ENTRA_API_APP_ID, OTLP_ACCESS_LOGS,
-# DEPLOY_PORTAL, ENTRA_PORTAL_APP_ID.
+# DEPLOY_PORTAL, ENTRA_PORTAL_APP_ID, DEPLOY_TEST_CLIENTS, OPEN_WEBUI_URL,
+# AGENTIC_DEVELOPER_IDS.
 # The model providers are set in main.bicepparam (llmProviders). IMAGE_TAG defaults to the git commit.
 set -euo pipefail
 
@@ -111,4 +112,9 @@ if [ -n "$portal_app" ]; then
   echo "Portal app ID:  $(output entraPortalAppId)"
   echo "                An administrator grants consent on its app registration (API permissions),"
   echo "                or nobody can sign in: Gateway.Access is admin-consent only."
+fi
+if [ -n "$(output testAgenticAppId)" ]; then
+  echo "Test clients:   agentic development $(output testAgenticAppId), Open WebUI $(output testOpenWebUiAppId)"
+  echo "                (admin consent granted; registered with limits)"
+  echo "agentic-developers group: $(output agenticDevelopersGroupId) (the agentic client's self-service group)"
 fi

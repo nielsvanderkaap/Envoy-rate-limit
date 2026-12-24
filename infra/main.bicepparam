@@ -42,6 +42,18 @@ param entraAppRoleAssignmentRequired = false
 param deployPortal = bool(readEnvironmentVariable('DEPLOY_PORTAL', 'true'))
 param entraPortalAppId = readEnvironmentVariable('ENTRA_PORTAL_APP_ID', '')
 
+// Test client applications (agentic development, Open WebUI) with admin consent,
+// registered with limits for these models; the group agentic-developers is the
+// agentic client's self-service group. DEPLOY_TEST_CLIENTS=false leaves them out.
+// AGENTIC_DEVELOPER_IDS: object IDs of users or groups to add, comma-separated.
+param deployTestClients = bool(readEnvironmentVariable('DEPLOY_TEST_CLIENTS', 'true'))
+param testClientModels = {
+  agentic: ['primary/gpt-5.4', 'primary/gpt-5.4-mini']
+  openWebUi: ['primary/gpt-5.4-mini']
+}
+param openWebUiUrl = readEnvironmentVariable('OPEN_WEBUI_URL', 'http://localhost:3000')
+param agenticDeveloperIds = readEnvironmentVariable('AGENTIC_DEVELOPER_IDS', '')
+
 // Operators who manage the configuration tables, for example:
 // [{ objectId: '<group object ID>', principalName: 'llm-gateway-operators', principalType: 'Group' }]
 param postgresEntraAdmins = []

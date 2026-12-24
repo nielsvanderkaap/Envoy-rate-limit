@@ -157,7 +157,7 @@ Run it again for every change: all steps are safe to repeat. The parameters are 
 
 ## After deploying
 
-**1. Register the models and a client application.** The easiest way is the admin API (see the main README, *Admin API*): assign yourself the `Gateway.Admin` role in the gateway's enterprise application, get a token for `<entraApiScope>` from a client an administrator consented to `Gateway.Access` (for example the Azure CLI, `04b07795-8ddb-461a-bbee-02f9e1bf7b46`: consent once with `az ad app permission grant --id 04b07795-8ddb-461a-bbee-02f9e1bf7b46 --api <entraApiAppId> --scope Gateway.Access`, then `token=$(az account get-access-token --scope <entraApiScope> --query accessToken -o tsv)`), and call `https://<gateway>/v1/admin/...`. The model ids are `<provider>/<model>`, and a client application's `id` is its Entra application (client) ID:
+**1. Register the models and a client application.** db-init already registers every model in `llmProviders` (enabled, no global limit), and with `deployTestClients` the two test client applications (*4. Test client applications*). Any other client application, and its limits, you register yourself. The easiest way is the admin API (see the main README, *Admin API*): assign yourself the `Gateway.Admin` role in the gateway's enterprise application, get a token for `<entraApiScope>` from a client an administrator consented to `Gateway.Access` (for example the Azure CLI, `04b07795-8ddb-461a-bbee-02f9e1bf7b46`: consent once with `az ad app permission grant --id 04b07795-8ddb-461a-bbee-02f9e1bf7b46 --api <entraApiAppId> --scope Gateway.Access`, then `token=$(az account get-access-token --scope <entraApiScope> --query accessToken -o tsv)`), and call `https://<gateway>/v1/admin/...`. The model ids are `<provider>/<model>`, and a client application's `id` is its Entra application (client) ID:
 
 ```sh
 admin() { curl -s -X "$1" "https://<gateway>/v1/admin/$2" -H "Authorization: Bearer $token" -H 'content-type: application/json' ${3:+-d "$3"}; }
@@ -209,6 +209,20 @@ For a user, the client app requests the delegated scope `<application ID URI>/Ga
 
 The portal's settings are described in [`portal/README.md`](../portal/README.md).
 
+**4. Test client applications.** With `deployTestClients` (`DEPLOY_TEST_CLIENTS`, on by default in `main.bicepparam`; turn it off for production), [`modules/entra-test-clients.bicep`](modules/entra-test-clients.bicep) creates two app registrations and a group, and grants tenant-wide **admin consent** for `Gateway.Access` (and the OpenID Connect scopes they sign in with) itself. The deploying user therefore needs a role that may grant tenant-wide consent, such as **Cloud Application Administrator**, and must be allowed to create security groups. db-init registers both as client applications, with limits for `testClientModels`, once; later changes in the portal or the admin API are kept.
+
+| | Agentic development | Open WebUI chatbot |
+|---|---|---|
+| App registration | *LLM gateway test: agentic development (<env>)*, a public client: the device code flow, or the authorization code flow with PKCE on `http://localhost` (any port) | *LLM gateway test: Open WebUI (<env>)*, a web app with the redirect URI `<openWebUiUrl>/oauth/oidc/callback` (`OPEN_WEBUI_URL`, default `http://localhost:3000`) |
+| Client application | *Agentic development (test)* | *Open WebUI (test)* |
+| Models | `primary/gpt-5.4` and `primary/gpt-5.4-mini`: 2,000,000 tokens a month per developer, 20,000,000 together | `primary/gpt-5.4-mini`: 200,000 tokens a month per user, 5,000,000 together |
+| Self-service group | **agentic-developers (<env>)**: its members, also through nested groups, create their own API keys for it in the portal | none |
+
+- **agentic-developers:** a security group owned by the deploying user. Add members in Entra ID, or with `AGENTIC_DEVELOPER_IDS` (object IDs of users or groups, comma-separated). Members need a new token (sign out and in) before the portal offers the client application.
+- **Agentic development:** developers either create an API key for it in the portal (**My API keys**) and give that to their tool, or sign in with the device code flow: `curl <login endpoint>/<tenant>/oauth2/v2.0/devicecode -d client_id=<testAgenticAppId> -d scope="<entraApiUserScope> offline_access"`.
+- **Open WebUI:** create its client secret (Bicep can't): `az ad app credential reset --id <testOpenWebUiAppId> --display-name open-webui --years 1`. Configure Open WebUI's OpenID Connect sign-in with that client ID and secret and the issuer `https://login.microsoftonline.com/<tenant>/v2.0`. For model calls it needs a token of its own client application: an API key of the client application itself (admin API, without `subject`; all its users share one budget), or each user's access token for `Gateway.Access`, so that every user has their own budget.
+- `deploy.sh` prints both application IDs and the group's object ID (outputs `testAgenticAppId`, `testOpenWebUiAppId`, `agenticDevelopersGroupId`).
+
 ## The db-init job
 
 [`db-init/`](../db-init/) is an image (`postgres:17-alpine` + `curl` + `jq`) that gets an Entra token for the job's system-assigned identity and runs [`db-init/init.d/*.sh`](../db-init/init.d/) in name order:
@@ -219,7 +233,8 @@ The portal's settings are described in [`portal/README.md`](../portal/README.md)
 | `20-app-role.sh` | Creates the Entra role for llm-access's identity (`pgaadauth_create_principal_with_oid`). |
 | `30-migrations.sh` | Applies `llm-access/migrations/*.sql` in order, each once and in its own transaction, recorded in `db_init_migrations`. |
 | `40-grants.sh` | Read/write on the tables for llm-access and the Entra administrators, also for later tables. |
-| `50-portal-client.sh` | Registers the portal's application ID (`PORTAL_CLIENT_ID`) as a client application with self-service, if it doesn't exist yet. Skipped without the portal. |
+| `50-portal-client.sh` | Registers the portal's application ID (`PORTAL_CLIENT_ID`) as a client application, without a self-service group, if it doesn't exist yet. Skipped without the portal. |
+| `60-seed.sh` | Registers the models in `llmProviders` (`SEED_MODELS`) and the test client applications with their limits (`SEED_CLIENTS`), each only if it doesn't exist yet. A deleted model comes back on the next run: disable it instead, or remove it from `llmProviders`. |
 
 The job has a manual trigger. `deploy.sh` starts it after every deployment, and every script is safe to run again. To run it by hand:
 

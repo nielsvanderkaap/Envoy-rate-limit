@@ -74,6 +74,23 @@ param entraPortalAppDisplayName string = 'LLM gateway portal (${environmentName}
 @description('Extra Microsoft Entra administrators of PostgreSQL, for example a group of operators: [{ objectId, principalName, principalType: Group|User|ServicePrincipal }]. They can manage the configuration tables.')
 param postgresEntraAdmins array = []
 
+// Test client applications --------------------------------------------------------
+
+@description('Create two test client applications with admin consent for Gateway.Access (modules/entra-test-clients.bicep): agentic development, with the self-service group agentic-developers, and an Open WebUI chatbot. db-init registers them with limits for testClientModels. The deploying user must be allowed to grant tenant-wide consent and create groups.')
+param deployTestClients bool = false
+
+@description('Models of the test client applications, as <provider>/<model> from llmProviders; others are left out.')
+param testClientModels object = {
+  agentic: ['primary/gpt-5.4', 'primary/gpt-5.4-mini']
+  openWebUi: ['primary/gpt-5.4-mini']
+}
+
+@description('Open WebUI\'s base URL, for its redirect URI <url>/oauth/oidc/callback.')
+param openWebUiUrl string = 'http://localhost:3000'
+
+@description('Object IDs of users or groups to add to agentic-developers, comma-separated.')
+param agenticDeveloperIds string = ''
+
 // LLM backend: model providers -----------------------------------------------------
 
 @description('The model providers. Each model gets its own Microsoft Foundry resource (so its own API key) with one deployment named after the model. Clients call /v1/<provider>/<model>/...; Envoy\'s routes for them are in envoy/envoy.azure.yaml, which must list the same models.')
@@ -190,6 +207,7 @@ var names = {
   dbInitJob: 'caj-${base}-db-init'
   entraApp: '${base}-${suffix}'
   entraPortalApp: '${base}-portal-${suffix}'
+  entraTestClients: '${base}-test-${suffix}'
 }
 
 var databaseName = 'access'
@@ -207,6 +225,9 @@ var providerModels = flatten(map(llmProviders, p => map(p.models, m => {
   provider: p.name
   id: '${p.name}-${replace(replace(toLower(m.name), '.', '-'), '_', '-')}'
 })))
+// The models as llm-access names them (<provider>/<model>): db-init registers them.
+var gatewayModels = map(providerModels, m => { id: '${m.provider}/${m.name}', description: '${m.name} (${m.provider})' })
+var gatewayModelIds = map(gatewayModels, m => m.id)
 var llmModels = map(providerModels, m => {
   ...m
   account: 'ais-${base}-${m.id}-${take(suffix, 6)}' // also its subdomain: globally unique
@@ -320,6 +341,42 @@ module entraPortalApp 'modules/entra-portal-app.bicep' = if (deployPortal && emp
 }
 
 var portalAppId = !deployPortal ? '' : empty(entraPortalAppId) ? entraPortalApp!.outputs.appId : entraPortalAppId
+
+// Test client applications, consented to Gateway.Access by this deployment.
+module entraTestClients 'modules/entra-test-clients.bicep' = if (deployTestClients) {
+  name: 'entraTestClients'
+  params: {
+    environmentName: environmentName
+    uniqueNamePrefix: names.entraTestClients
+    gatewayAppId: apiAppId
+    gatewayScopeId: empty(entraApiAppId) ? entraApp!.outputs.scopeId : ''
+    openWebUiUrl: openWebUiUrl
+    agenticDeveloperIds: filter(map(split(agenticDeveloperIds, ','), id => trim(id)), id => !empty(id))
+  }
+}
+
+// Client applications db-init registers when they aren't yet, with limits for their
+// models (only models in llmProviders; tokens per calendar month).
+var seedClients = !deployTestClients
+  ? []
+  : [
+      {
+        id: entraTestClients!.outputs.agenticAppId
+        name: 'Agentic development (test)'
+        self_service_group: entraTestClients!.outputs.agenticDevelopersGroupId
+        models: filter(testClientModels.agentic, m => contains(gatewayModelIds, m))
+        bucket_tokens: 2000000 // each developer
+        client_tokens: 20000000 // all of them together
+      }
+      {
+        id: entraTestClients!.outputs.openWebUiAppId
+        name: 'Open WebUI (test)'
+        self_service_group: null
+        models: filter(testClientModels.openWebUi, m => contains(gatewayModelIds, m))
+        bucket_tokens: 200000
+        client_tokens: 5000000
+      }
+    ]
 
 var apiIdentifierUri = empty(entraApiAppId) ? entraApp!.outputs.identifierUri : entraApiIdentifierUri
 // Scopes of the gateway's API: <application ID URI, or the app ID>/<scope>. An
@@ -793,6 +850,9 @@ module dbInitJob 'br/public:avm/res/app/job:0.7.2' = if (deployApps) {
           { name: 'APP_ROLE', value: names.llmAccessApp }
           { name: 'APP_ROLE_OBJECT_ID', value: llmAccessApp!.outputs.systemAssignedMIPrincipalId! }
           { name: 'APP_ROLE_TYPE', value: 'service' }
+          // Registers the models in llmProviders, and the test client applications.
+          { name: 'SEED_MODELS', value: string(gatewayModels) }
+          { name: 'SEED_CLIENTS', value: string(seedClients) }
         ], deployPortal ? [
           // Registers the portal as a client application (no self-service group).
           { name: 'PORTAL_CLIENT_ID', value: portalAppId }
@@ -900,6 +960,15 @@ output portalUrl string = deployPortal ? portalUrl : ''
 
 @description('Client ID of the portal\'s app registration: its client application in the gateway; empty without deployPortal.')
 output entraPortalAppId string = portalAppId
+
+@description('Application ID of the agentic development test client; empty without deployTestClients.')
+output testAgenticAppId string = deployTestClients ? entraTestClients!.outputs.agenticAppId : ''
+
+@description('Application ID of the Open WebUI test client; empty without deployTestClients.')
+output testOpenWebUiAppId string = deployTestClients ? entraTestClients!.outputs.openWebUiAppId : ''
+
+@description('Object ID of the group agentic-developers; empty without deployTestClients.')
+output agenticDevelopersGroupId string = deployTestClients ? entraTestClients!.outputs.agenticDevelopersGroupId : ''
 
 @description('Name of the portal\'s container app; empty without deployPortal.')
 output portalAppName string = deployPortal ? names.portalApp : ''
