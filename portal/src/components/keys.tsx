@@ -11,7 +11,7 @@ export function KeyTable({
   showOwner,
   clients,
   showInactive,
-  ownSubject,
+  ownOid,
   onRevoke,
 }: {
   keys: APIKey[]
@@ -20,7 +20,7 @@ export function KeyTable({
   clients?: ClientRef[]
   showInactive: boolean
   /** The signed-in user: keys created by someone else are marked. */
-  ownSubject?: string
+  ownOid?: string
   onRevoke: (k: APIKey) => void
 }) {
   const shown = showInactive ? keys : keys.filter((k) => keyStatus(k) === 'active')
@@ -60,11 +60,11 @@ export function KeyTable({
                     </div>
                   </td>
                 )}
-                {showOwner && <td>{k.subject ? <code>{k.subject}</code> : <Badge kind="info">client application</Badge>}</td>}
+                {showOwner && <td>{k.oid ? <code>{k.oid}</code> : <Badge kind="info">client application</Badge>}</td>}
                 <td>
                   {fmtDate(k.created_at)}
-                  {ownSubject !== undefined && k.created_by !== ownSubject && <div className="muted small">by an administrator</div>}
-                  {ownSubject === undefined && <div className="muted small">by {k.created_by}</div>}
+                  {ownOid !== undefined && k.created_by !== ownOid && <div className="muted small">by an administrator</div>}
+                  {ownOid === undefined && <div className="muted small">by {k.created_by}</div>}
                 </td>
                 <td>{k.expires_at ? fmtDate(k.expires_at) : 'never'}</td>
                 <td>{fmtDate(k.last_used_at)}</td>
@@ -97,10 +97,10 @@ const expiryChoices = [
 ]
 
 /** A new key, with the client application picked in the dialog when it offered a choice. */
-export type KeyToCreate = NewKey & { subject?: string; client?: string }
+export type KeyToCreate = NewKey & { oid?: string; client?: string }
 
 /**
- * Creates a key. With forClient, an administrator picks a user (subject) or the
+ * Creates a key. With forClient, an administrator picks a user (oid) or the
  * client application. With clients, the user picks the client application the key
  * is for, defaultClient first. Render it only while it is open.
  */
@@ -120,7 +120,7 @@ export function CreateKeyDialog({
   const [name, setName] = useState('')
   const [days, setDays] = useState(90)
   const [owner, setOwner] = useState<'user' | 'client'>('user')
-  const [subject, setSubject] = useState('')
+  const [oid, setOid] = useState('')
   const [client, setClient] = useState(() =>
     clients?.some((c) => c.id === defaultClient) ? defaultClient! : (clients?.[0]?.id ?? ''),
   )
@@ -139,9 +139,9 @@ export function CreateKeyDialog({
           k.client = client
         }
         if (forClient && owner === 'user') {
-          const s = subject.trim()
-          if (s === '' || s.length > 200) throw new Error('Enter the user (sub claim), at most 200 characters.')
-          k.subject = s
+          const s = oid.trim()
+          if (s === '' || s.length > 200) throw new Error("Enter the user's object ID (oid), at most 200 characters.")
+          k.oid = s
         }
         await onCreate(k)
       }}
@@ -181,8 +181,8 @@ export function CreateKeyDialog({
           </label>
           {owner === 'user' && (
             <label>
-              User (the <code>sub</code> claim as the gateway sees it)
-              <input value={subject} onChange={(e) => setSubject(e.target.value)} maxLength={200} autoComplete="off" spellCheck={false} />
+              User: their Entra object ID (the <code>oid</code> claim)
+              <input value={oid} onChange={(e) => setOid(e.target.value)} maxLength={200} autoComplete="off" spellCheck={false} />
             </label>
           )}
           <label className="inline">

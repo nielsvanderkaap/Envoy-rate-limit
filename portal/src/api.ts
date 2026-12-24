@@ -5,7 +5,7 @@
 // only hides what the caller can't use.
 
 export interface Me {
-  subject: string
+  oid: string
   client_app: string
   /** "admin", or none. */
   roles: string[]
@@ -53,7 +53,7 @@ export interface APIKey {
   name: string
   prefix: string
   client_app_id: string
-  subject?: string
+  oid?: string
   created_by: string
   created_at: string
   expires_at?: string
@@ -120,10 +120,10 @@ export function createApi(token: TokenSource) {
     me: () => request<Me>('GET', '/v1/me'),
 
     // The caller's own keys in a client application whose self-service group they are in (one of
-    // me.self_service_clients). A user may only use these; the subject also keeps an
+    // me.self_service_clients). A user may only use these; the oid also keeps an
     // administrator to their own keys.
-    myKeys: (me: Me, client: string) => list<APIKey>(`${keysPath(client)}?subject=${encodeURIComponent(me.subject)}`),
-    createMyKey: (me: Me, client: string, k: NewKey) => request<CreatedKey>('POST', keysPath(client), { ...k, subject: me.subject }),
+    myKeys: (me: Me, client: string) => list<APIKey>(`${keysPath(client)}?oid=${encodeURIComponent(me.oid)}`),
+    createMyKey: (me: Me, client: string, k: NewKey) => request<CreatedKey>('POST', keysPath(client), { ...k, oid: me.oid }),
     revokeMyKey: (client: string, id: string) => request<void>('DELETE', `${keysPath(client)}/${seg(id)}`),
 
     // Admin: models.
@@ -144,14 +144,14 @@ export function createApi(token: TokenSource) {
       request<void>('DELETE', `/v1/admin/clients/${seg(client)}/limits/${modelPath(model)}`),
 
     // Admin: API keys of a client application's users and of the application itself.
-    clientKeys: (client: string, f: { subject?: string; clientOnly?: boolean } = {}) => {
+    clientKeys: (client: string, f: { oid?: string; clientOnly?: boolean } = {}) => {
       const q = new URLSearchParams()
-      if (f.subject) q.set('subject', f.subject)
+      if (f.oid) q.set('oid', f.oid)
       if (f.clientOnly) q.set('type', 'client')
       const qs = q.size ? `?${q}` : ''
       return list<APIKey>(`${keysPath(client)}${qs}`)
     },
-    createClientKey: (client: string, k: NewKey & { subject?: string }) => request<CreatedKey>('POST', keysPath(client), k),
+    createClientKey: (client: string, k: NewKey & { oid?: string }) => request<CreatedKey>('POST', keysPath(client), k),
     revokeClientKey: (client: string, id: string) => request<void>('DELETE', `${keysPath(client)}/${seg(id)}`),
   }
 }

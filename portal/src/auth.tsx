@@ -174,7 +174,7 @@ export function AuthProvider({ config, children }: { config: PortalConfig; child
     user,
     me,
     api,
-    name: String(user.profile.name ?? user.profile.preferred_username ?? me.subject),
+    name: String(user.profile.name ?? user.profile.preferred_username ?? me.oid),
     isAdmin: me.roles.includes('admin'),
     canManageOwnKeys: me.self_service_clients.length > 0,
     expired,

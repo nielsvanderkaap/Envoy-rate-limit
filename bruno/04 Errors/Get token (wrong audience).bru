@@ -5,14 +5,14 @@ meta {
 }
 
 get {
-  url: {{idpUrl}}/token?client_id={{clientId}}&sub={{user}}&aud=other
+  url: {{idpUrl}}/token?client_id={{clientId}}&oid={{user}}&aud=other
   body: none
   auth: none
 }
 
 params:query {
   client_id: {{clientId}}
-  sub: {{user}}
+  oid: {{user}}
   aud: other
 }
 

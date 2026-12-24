@@ -15,18 +15,18 @@ create table client_applications (
     created_at          timestamptz not null default now()
 );
 
--- Users aren't stored: a user is (client_id, sub) from the access token, and each
+-- Users aren't stored: a user is (client_id, oid) from the access token, and each
 -- user of a client application has a budget of their own (a bucket, see llm-access).
 
--- API keys of a user (subject) of a client application, or of the client
--- application itself (subject null). A user's key shares that user's budget; the
+-- API keys of a user (oid) of a client application, or of the client
+-- application itself (oid null). A user's key shares that user's budget; the
 -- client application's own keys share one budget. created_by is who created it:
 -- the user, or an administrator. Only the SHA-256 of the key is stored.
 create table api_keys (
     id             uuid primary key default gen_random_uuid(),
     client_app_id  text not null references client_applications(id) on delete cascade,
-    subject        text,                      -- sub of the user it belongs to; null = the client application
-    created_by     text not null,             -- sub of the user or administrator who created it
+    oid            text,                      -- oid of the user it belongs to (the access token's oid claim); null = the client application
+    created_by     text not null,             -- oid of the user or administrator who created it
     name           text not null,
     prefix         text not null,             -- first characters, to recognise the key
     key_hash       bytea not null unique,
@@ -35,7 +35,7 @@ create table api_keys (
     revoked_at     timestamptz,
     last_used_at   timestamptz
 );
-create index api_keys_owner_idx on api_keys (client_app_id, subject);
+create index api_keys_owner_idx on api_keys (client_app_id, oid);
 
 -- Models that can be called. A model must be registered and enabled here, and the
 -- client application must have limits for it, or for every model, in model_limits.

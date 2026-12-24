@@ -1,5 +1,5 @@
 // Package me is GET /v1/me: who the caller is to the gateway, for a portal that
-// shows each user what they may manage. Any OAuth2 access token with a sub claim:
+// shows each user what they may manage. Any OAuth2 access token with an oid claim:
 // no role or group needed, and the client application needn't be registered. It
 // authorizes the caller itself (identity.Require); ext_authz doesn't run here. It
 // runs behind Envoy, whose jwt_authn validates the access token and forwards its
@@ -27,7 +27,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 
 // Response is the caller as the gateway sees them.
 type Response struct {
-	Subject   string `json:"subject"`
+	OID       string `json:"oid"`
 	ClientApp string `json:"client_app"`
 	// admin, or none: the gateway role the access token carries.
 	Roles []string `json:"roles"`
@@ -52,7 +52,7 @@ type ClientRef struct {
 func (h *Handler) get(w http.ResponseWriter, r *http.Request) {
 	c, _ := identity.FromContext(r.Context())
 	res := Response{
-		Subject:            c.Subject,
+		OID:                c.OID,
 		ClientApp:          c.ClientApp,
 		Roles:              append([]string{}, c.Roles...),
 		SelfServiceClients: []ClientRef{},

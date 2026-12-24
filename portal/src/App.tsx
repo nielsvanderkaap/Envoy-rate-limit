@@ -33,7 +33,7 @@ function Layout() {
           {isAdmin && <NavLink to="/admin/clients">Client applications</NavLink>}
         </nav>
         <div className="user">
-          <span title={`sub: ${me.subject}`}>{name}</span>
+          <span title={`Object ID (oid): ${me.oid}`}>{name}</span>
           {me.roles.map((r) => (
             <span key={r} className="badge badge-info">
               {r}

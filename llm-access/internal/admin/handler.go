@@ -56,12 +56,12 @@ func (h *Handler) Register(mux *http.ServeMux) {
 }
 
 // authorized authorizes every admin API request and logs every change with the
-// caller's sub. It needs an OAuth2 access token with a sub claim (identity.Require).
+// caller's oid. It needs an OAuth2 access token with an oid claim (identity.Require).
 // Administrators may call everything. With users set, so may members of the self-
 // service group of the client application in the path (the token's groups claim).
 // The group is read on every request, so changing or clearing it takes effect at
 // once; a change of membership takes effect with the user's next token. The token's
-// client application doesn't matter, nor whether it is registered: sub identifies
+// client application doesn't matter, nor whether it is registered: oid identifies
 // the user in every client application.
 func (h *Handler) authorized(next http.HandlerFunc, users bool) http.Handler {
 	return h.Identity.Require(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -91,7 +91,7 @@ func (h *Handler) authorized(next http.HandlerFunc, users bool) http.Handler {
 		}
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next(rec, r)
-		log.Printf("admin: %s %s -> %d by %s", r.Method, r.URL.Path, rec.status, c.Subject)
+		log.Printf("admin: %s %s -> %d by %s", r.Method, r.URL.Path, rec.status, c.OID)
 	}))
 }
 

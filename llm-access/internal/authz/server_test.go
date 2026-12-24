@@ -62,11 +62,12 @@ func TestLLMRouteNeedsCredentials(t *testing.T) {
 		claims map[string]any
 	}{
 		"no credentials": {nil, nil},
-		"no sub":         {nil, map[string]any{"client_id": "c"}},
-		"no client id":   {nil, map[string]any{"sub": "u", "roles": []any{"Gateway.Admin"}}},
+		"no oid":         {nil, map[string]any{"client_id": "c"}},
+		"sub only":       {nil, map[string]any{"sub": "u", "client_id": "c"}},
+		"no client id":   {nil, map[string]any{"oid": "u", "roles": []any{"Gateway.Admin"}}},
 		// The admin API and /v1/me no longer have their own checks: should ext_authz
 		// run there by mistake, they are LLM calls and an admin token doesn't help.
-		"old admin route": {map[string]string{"route": "admin"}, map[string]any{"sub": "root", "roles": []any{"Gateway.Admin"}}},
+		"old admin route": {map[string]string{"route": "admin"}, map[string]any{"oid": "root", "roles": []any{"Gateway.Admin"}}},
 		"old me route":    {map[string]string{"route": "me"}, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -83,7 +84,7 @@ func TestLLMRouteNeedsCredentials(t *testing.T) {
 
 func TestResponseHeaders(t *testing.T) {
 	res, err := allowed{
-		p:      store.Principal{ClientAppID: "chat-app", Subject: "alice", BucketID: "b1"},
+		p:      store.Principal{ClientAppID: "chat-app", OID: "alice", BucketID: "b1"},
 		method: MethodOAuth2,
 	}.response()
 	if err != nil {
@@ -93,7 +94,7 @@ func TestResponseHeaders(t *testing.T) {
 	for _, h := range res.GetOkResponse().GetHeaders() {
 		set[h.GetHeader().GetKey()] = h.GetHeader().GetValue()
 	}
-	want := map[string]string{HeaderBucket: "b1", HeaderClientApp: "chat-app", HeaderSubject: "alice", HeaderMethod: MethodOAuth2}
+	want := map[string]string{HeaderBucket: "b1", HeaderClientApp: "chat-app", HeaderOID: "alice", HeaderMethod: MethodOAuth2}
 	if !reflect.DeepEqual(set, want) {
 		t.Fatalf("headers = %v, want %v", set, want)
 	}
@@ -105,10 +106,10 @@ func TestResponseHeaders(t *testing.T) {
 		}
 	}
 
-	// A client application's own key: no subject, so a client-sent one is removed.
+	// A client application's own key: no oid, so a client-sent one is removed.
 	res, _ = allowed{p: store.Principal{ClientAppID: "chat-app", BucketID: "b2"}, method: MethodAPIKey}.response()
-	if !contains(res.GetOkResponse().GetHeadersToRemove(), HeaderSubject) {
-		t.Errorf("%s should be removed", HeaderSubject)
+	if !contains(res.GetOkResponse().GetHeadersToRemove(), HeaderOID) {
+		t.Errorf("%s should be removed", HeaderOID)
 	}
 }
 

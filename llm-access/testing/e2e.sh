@@ -5,8 +5,8 @@ GW=http://localhost:10000
 IDP=http://localhost:9000
 pass=0 fail=0
 
-token() { # client_id sub [extra query]
-  curl -s "$IDP/token?client_id=$1&sub=$2${3:-}" | sed -E 's/.*"access_token":"([^"]+)".*/\1/'
+token() { # client_id oid [extra query]
+  curl -s "$IDP/token?client_id=$1&oid=$2${3:-}" | sed -E 's/.*"access_token":"([^"]+)".*/\1/'
 }
 
 # chat <expected status> <description> <model> <tokens> <curl auth args...>
@@ -42,7 +42,7 @@ has() { # want(yes|no) needle desc: does BODY contain needle?
   case "$BODY" in *"$2"*) check "$1" yes "$3";; *) check "$1" no "$3";; esac
 }
 # The bucket id llm-access derives (store.BucketID): the first 128 bits of a SHA-256.
-bucket_id() { # client [subject]
+bucket_id() { # client [oid]
   if [ -n "${2:-}" ]; then printf 'user:%d:%s:%s' "${#1}" "$1" "$2"; else printf 'client:%d:%s' "${#1}" "$1"; fi |
     sha256sum | cut -c1-32
 }
@@ -87,16 +87,16 @@ KEY_ID=$(printf '%s' "$resp" | head -1 | sed -E 's/.*"id":"([^"]+)".*/\1/')
 case "$KEY" in GW_*) check yes yes "key starts with GW_";; *) check yes "no ($KEY)" "key starts with GW_";; esac
 code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$GW$KEYS" -H "authorization: Bearer $KEY" -d '{"name":"x"}')
 check 401 "$code" "an API key cannot create API keys"
-code=$(curl -s -o /dev/null -w '%{http_code}' "$GW$KEYS" -H "x-gw-subject: alice" -H "x-gw-roles: admin" -H "x-gw-client-app: chat-app" -H "x-gw-bucket: $ALICE_BUCKET" -H "x-gw-auth-method: oauth2")
+code=$(curl -s -o /dev/null -w '%{http_code}' "$GW$KEYS" -H "x-gw-oid: alice" -H "x-gw-roles: admin" -H "x-gw-client-app: chat-app" -H "x-gw-bucket: $ALICE_BUCKET" -H "x-gw-auth-method: oauth2")
 check 401 "$code" "forged x-gw-* headers without a token"
 # The admin API and /v1/me trust the token payload jwt_authn forwards in x-jwt-payload.
-FORGED=$(printf '{"sub":"root","client_id":"chat-app","roles":["Gateway.Admin"]}' | base64 | tr -d '\n=' | tr '+/' '-_')
+FORGED=$(printf '{"oid":"root","client_id":"chat-app","roles":["Gateway.Admin"]}' | base64 | tr -d '\n=' | tr '+/' '-_')
 code=$(curl -s -o /dev/null -w '%{http_code}' "$GW/v1/admin/models" -H "x-jwt-payload: $FORGED")
 check 401 "$code" "forged x-jwt-payload without a token"
 code=$(curl -s -o /dev/null -w '%{http_code}' "$GW/v1/admin/models" -H "authorization: Bearer $BOB" -H "x-jwt-payload: $FORGED")
 check 403 "$code" "forged admin x-jwt-payload with a user's token"
 BODY=$(curl -s "$GW/v1/me" -H "authorization: Bearer $BOB" -H "x-jwt-payload: $FORGED")
-has yes '"subject":"bob"' ".../v1/me sees the token's sub, not the forged one"
+has yes '"oid":"bob"' ".../v1/me sees the token's oid, not the forged one"
 
 echo "== One budget per user: 1000 tokens/month on gpt-4o, for OAuth2 and API keys together"
 chat 200 "API key as Bearer, 300 tokens"  gpt-4o 300 -H "authorization: Bearer $KEY"
@@ -156,24 +156,24 @@ req GET /v1/admin/clients/chat-app "$ALICE"
 check 403 "$CODE" "...nor the client application itself"
 req GET /v1/admin/models "$ALICE"
 check 403 "$CODE" "...nor the rest of the admin API"
-req GET "$KEYS?subject=bob" "$ALICE"
+req GET "$KEYS?oid=bob" "$ALICE"
 check 403 "$CODE" "alice can't list bob's keys"
 req GET "$KEYS?type=client" "$ALICE"
 check 403 "$CODE" "...nor the client application's"
-req POST $KEYS "$ALICE" '{"name":"x","subject":"bob"}'
+req POST $KEYS "$ALICE" '{"name":"x","oid":"bob"}'
 check 403 "$CODE" "alice can't create a key for bob"
-req POST $KEYS "$ALICE" '{"name":"x","subject":"alice","extra":1}'
+req POST $KEYS "$ALICE" '{"name":"x","oid":"alice","extra":1}'
 check 400 "$CODE" "unknown fields are refused"
-req GET "$KEYS?subject=alice" "$ALICE"
-check 200 "$CODE" "alice may name herself as the subject"
+req GET "$KEYS?oid=alice" "$ALICE"
+check 200 "$CODE" "alice may give her own oid"
 
 echo "== Users: a key for another client application, picked in the portal"
-# Signed in to the portal, alice creates a key for chat-app: sub is the same user
+# Signed in to the portal, alice creates a key for chat-app: oid is the same user
 # in every client application, so it counts against her own bucket in chat-app.
 ALICE_PORTAL=$(token gateway-portal alice '&groups=chat-app-key-users,portal-key-users')
 req POST $KEYS "$ALICE_PORTAL" '{"name":"from the portal","expires_in_days":7}'
 check 201 "$CODE" "alice creates a chat-app key with her portal token"
-has yes '"client_app_id":"chat-app","subject":"alice","created_by":"alice"' "...for herself, in chat-app"
+has yes '"client_app_id":"chat-app","oid":"alice","created_by":"alice"' "...for herself, in chat-app"
 PORTAL_KEY=$(field key)
 PORTAL_KEY_ID=$(field id)
 chat 200 "the key calls a model as chat-app"  gpt-4.1 5 -H "authorization: Bearer $PORTAL_KEY"
@@ -287,7 +287,7 @@ req DELETE /v1/admin/clients/batch-app/limits/gpt-global "$ADMIN"
 check 404 "$CODE" "...only once"
 
 echo "== Admin API: API keys for users and clients"
-req POST /v1/admin/clients/chat-app/api-keys "$ADMIN" '{"name":"for hank","subject":"hank","expires_in_days":1}'
+req POST /v1/admin/clients/chat-app/api-keys "$ADMIN" '{"name":"for hank","oid":"hank","expires_in_days":1}'
 check 201 "$CODE" "admin creates a key for user hank"
 HANK_KEY=$(field key); HANK_KEY_ID=$(field id)
 has yes '"created_by":"root"' "...recorded as created by the admin"
@@ -310,7 +310,7 @@ has yes "$CLIENT_KEY_ID" "list the client's own keys"
 req DELETE "$KEYS/$CLIENT_KEY_ID" "$ALICE"
 check 404 "$CODE" "alice can't revoke the client's key"
 has no "$HANK_KEY_ID" "...without the users' keys"
-req GET "/v1/admin/clients/chat-app/api-keys?subject=hank" "$ADMIN"
+req GET "/v1/admin/clients/chat-app/api-keys?oid=hank" "$ADMIN"
 has yes "$HANK_KEY_ID" "list hank's keys"
 has no "$CLIENT_KEY_ID" "...without the client's"
 req DELETE "/v1/admin/clients/batch-app/api-keys/$CLIENT_KEY_ID" "$ADMIN"
@@ -361,7 +361,7 @@ check 200 "$CODE" "/v1/me without roles or groups"
 has yes '"roles":[]' "...no roles"
 has yes '"self_service_clients":[]' "...and no client applications to pick"
 req GET /v1/me "$ALICE"
-has yes '"subject":"alice","client_app":"chat-app","roles":[],"self_service":true' "alice: no role, self-service in chat-app"
+has yes '"oid":"alice","client_app":"chat-app","roles":[],"self_service":true' "alice: no role, self-service in chat-app"
 has yes '"self_service_clients":[{"id":"chat-app","name":"Chat application"},{"id":"gateway-portal","name":"Gateway portal"}]' "...the client applications she may pick, not batch-app"
 req GET /v1/me "$ADMIN"
 has yes '"roles":["admin"],"self_service":false' "admin: admin role, unregistered client"
@@ -403,13 +403,13 @@ C=$(printf '%s' "$V" | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/
 AUTHZ="response_type=code&client_id=gateway-portal&redirect_uri=$PORTAL/callback&scope=openid%20profile%20Gateway.Access&state=s1&code_challenge=$C&code_challenge_method=S256"
 CODE=$(curl -s -o /dev/null -w '%{http_code}' "$IDP/authorize?${AUTHZ/$PORTAL\/callback/https://evil.example/cb}")
 check 400 "$CODE" "an unregistered redirect_uri is refused"
-LOC=$(curl -s -o /dev/null -w '%{redirect_url}' -X POST "$IDP/authorize" -d "$AUTHZ&sub=pat&groups=portal-key-users&signin=1")
+LOC=$(curl -s -o /dev/null -w '%{redirect_url}' -X POST "$IDP/authorize" -d "$AUTHZ&oid=pat&groups=portal-key-users&signin=1")
 case "$LOC" in "$PORTAL/callback?code="*"&state=s1"|"$PORTAL/callback?state=s1&code="*) check yes yes "sign-in redirects with a code";; *) check yes no "sign-in redirects with a code: $LOC";; esac
 AUTH_CODE=$(printf '%s' "$LOC" | sed -E 's/.*[?&]code=([^&]+).*/\1/')
 tok() { curl -s -X POST "$IDP/token" -d "grant_type=authorization_code&client_id=gateway-portal&redirect_uri=$PORTAL/callback&code=$AUTH_CODE&code_verifier=$1"; }
 BODY=$(tok wrong-verifier)
 has yes invalid_grant "a wrong code_verifier is refused"
-LOC=$(curl -s -o /dev/null -w '%{redirect_url}' -X POST "$IDP/authorize" -d "$AUTHZ&sub=pat&groups=portal-key-users&signin=1")
+LOC=$(curl -s -o /dev/null -w '%{redirect_url}' -X POST "$IDP/authorize" -d "$AUTHZ&oid=pat&groups=portal-key-users&signin=1")
 AUTH_CODE=$(printf '%s' "$LOC" | sed -E 's/.*[?&]code=([^&]+).*/\1/')
 BODY=$(tok "$V")
 has yes '"id_token"' "the code and verifier give an ID token"
@@ -418,37 +418,37 @@ PAT=$(field access_token)
 BODY=$(tok "$V")
 has yes invalid_grant "a code works once"
 BODY=$(curl -s $PORTAL/v1/me -H "authorization: Bearer $PAT")
-has yes '"subject":"pat","client_app":"gateway-portal","roles":[],"self_service":true' "the portal's token, with the groups from the form, is accepted by the gateway"
+has yes '"oid":"pat","client_app":"gateway-portal","roles":[],"self_service":true' "the portal's token, with the groups from the form, is accepted by the gateway"
 BODY=$(curl -s -X POST "$IDP/token" -d "grant_type=refresh_token&client_id=gateway-portal&refresh_token=x")
 has yes unsupported_grant_type "no refresh token grant"
 
 echo "== Access logs"
-# The admin API and /v1/me have no ext_authz: the log takes the sub from the token.
+# The admin API and /v1/me have no ext_authz: the log takes the oid from the token.
 MARK="e2e-$(date +%s)-$RANDOM"
 req GET "/v1/me?mark=$MARK" "$ALICE"
 req GET "/v1/admin/models?mark=$MARK" "$ADMIN"
 req GET "/v1/admin/models?mark=$MARK-denied" "$BOB"
 sleep 1   # the last request's record is written when its stream completes
-logged_sub() { # path: the sub in Envoy's stdout access log line of that request
+logged_user() { # path: the user in Envoy's stdout access log line of that request
   local line i
   for i in $(seq 30); do   # Envoy flushes the stdout log every 10 seconds
     line=$(docker compose -p llmgw logs --no-log-prefix envoy 2>/dev/null | grep -F " $1 " | head -1)
     [ -n "$line" ] && break
     sleep 1
   done
-  printf '%s' "$line" | grep -o ' sub=[^ ]*' | cut -d= -f2
+  printf '%s' "$line" | grep -o ' user=[^ ]*' | cut -d= -f2
 }
-check alice "$(logged_sub "/v1/me?mark=$MARK")" "/v1/me is logged with the caller's sub"
-check root "$(logged_sub "/v1/admin/models?mark=$MARK")" "the admin API is logged with the caller's sub"
-check bob "$(logged_sub "/v1/admin/models?mark=$MARK-denied")" "...also when refused (403)"
-# The same sub in the OTLP record (the collector prints each record with its attributes).
-otlp_sub() { # path
+check alice "$(logged_user "/v1/me?mark=$MARK")" "/v1/me is logged with the caller's oid"
+check root "$(logged_user "/v1/admin/models?mark=$MARK")" "the admin API is logged with the caller's oid"
+check bob "$(logged_user "/v1/admin/models?mark=$MARK-denied")" "...also when refused (403)"
+# The same oid in the OTLP record (the collector prints each record with its attributes).
+otlp_user() { # path
   docker compose -p llmgw logs --no-log-prefix otel-collector 2>/dev/null |
-    awk -v p="$1" '/LogRecord #/ { if (hit) exit; sub_="" } /user\.sub: Str\(/ { sub_=$0 } index($0, "url.path: Str(" p ")") { hit=1 } END { if (hit) print sub_ }' |
-    sed -E 's/.*user\.sub: Str\(([^)]*)\).*/\1/'
+    awk -v p="$1" '/LogRecord #/ { if (hit) exit; sub_="" } /user\.id: Str\(/ { sub_=$0 } index($0, "url.path: Str(" p ")") { hit=1 } END { if (hit) print sub_ }' |
+    sed -E 's/.*user\.id: Str\(([^)]*)\).*/\1/'
 }
-check alice "$(otlp_sub "/v1/me?mark=$MARK")" "OTLP: /v1/me has user.sub"
-check root "$(otlp_sub "/v1/admin/models?mark=$MARK")" "OTLP: the admin API has user.sub"
+check alice "$(otlp_user "/v1/me?mark=$MARK")" "OTLP: /v1/me has user.id"
+check root "$(otlp_user "/v1/admin/models?mark=$MARK")" "OTLP: the admin API has user.id"
 stats=$(curl -s localhost:9901/stats)
 stat() { printf '%s\n' "$stats" | grep "^$1: " | cut -d' ' -f2; }
 check "$(stat http.llm.downstream_rq_completed)" "$(stat access_logs.open_telemetry_access_log.logs_written)" "every request produced an OTLP log record"

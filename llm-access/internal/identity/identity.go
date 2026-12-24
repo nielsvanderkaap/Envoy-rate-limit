@@ -1,5 +1,5 @@
-// Package identity is who an OAuth2 access token says the caller is: subject,
-// client application, gateway roles and groups. ext_authz reads it for LLM calls.
+// Package identity is who an OAuth2 access token says the caller is: user (the oid
+// claim), client application, gateway roles and groups. ext_authz reads it for LLM calls.
 // The admin API and /v1/me authorize with it themselves: Envoy's jwt_authn validates
 // their access token and forwards its payload in HeaderPayload (ext_authz doesn't
 // run on those routes), and Require turns that into a Caller.
@@ -21,6 +21,12 @@ import (
 // client-sent value before jwt_authn runs, so only a validated payload gets here.
 const HeaderPayload = "x-jwt-payload"
 
+// OIDClaim identifies the user: Entra ID's object ID (oid), a GUID that is the
+// same in every application of the tenant and that the Entra admin center shows. For
+// the client credentials flow it is the calling app's service principal. Entra's sub
+// isn't used: it is pairwise (it differs per application) and can't be looked up.
+const OIDClaim = "oid"
+
 // RoleAdmin is the only gateway role, mapped from the configured role value in the
 // roles claim: the admin API. Users may manage their own API keys by group
 // membership instead (Caller.Groups). API keys have no roles or groups.
@@ -33,9 +39,9 @@ type Config struct {
 	GroupsClaim    string   // e.g. groups
 }
 
-// Caller is the subject of a validated access token.
+// Caller is who a validated access token is about.
 type Caller struct {
-	Subject   string
+	OID       string   // the OIDClaim: the user, or a client credentials app's service principal
 	ClientApp string   // empty when no client id claim is set
 	Roles     []string // RoleAdmin, or none
 	Groups    []string // the groups claim's values, as they are
@@ -54,7 +60,7 @@ func (c Caller) InGroup(group string) bool { return group != "" && slices.Contai
 // space-separated string; role values other than the admin role are ignored.
 func (cfg Config) FromClaims(claims map[string]any) Caller {
 	c := Caller{}
-	c.Subject, _ = claims["sub"].(string)
+	c.OID, _ = claims[OIDClaim].(string)
 	for _, name := range cfg.ClientIDClaims {
 		if c.ClientApp, _ = claims[name].(string); c.ClientApp != "" {
 			break
@@ -100,14 +106,14 @@ func groupsOverage(claims map[string]any, groupsClaim string) bool {
 
 type ctxKey struct{}
 
-// Require serves next only for a request with a validated access token that has a
-// sub claim, with the Caller in the request context (see FromContext); others get
-// 401.
+// Require serves next only for a request with a validated access token that has an
+// oid claim (OIDClaim), with the Caller in the request context (see
+// FromContext); others get 401.
 func (cfg Config) Require(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, ok := cfg.fromRequest(r)
 		if !ok {
-			httpapi.WriteError(w, http.StatusUnauthorized, "an OAuth2 access token with a sub claim is required")
+			httpapi.WriteError(w, http.StatusUnauthorized, "an OAuth2 access token with an "+OIDClaim+" claim is required")
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, c)))
@@ -135,5 +141,5 @@ func (cfg Config) fromRequest(r *http.Request) (Caller, bool) {
 		return Caller{}, false
 	}
 	c := cfg.FromClaims(claims)
-	return c, c.Subject != ""
+	return c, c.OID != ""
 }

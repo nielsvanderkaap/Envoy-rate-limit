@@ -43,7 +43,7 @@ const (
 const (
 	HeaderBucket    = "x-gw-bucket"
 	HeaderClientApp = "x-gw-client-app"
-	HeaderSubject   = "x-gw-subject"
+	HeaderOID       = "x-gw-oid"
 	HeaderMethod    = "x-gw-auth-method"
 )
 
@@ -110,7 +110,7 @@ func (a allowed) response() (*authv3.CheckResponse, error) {
 	for k, v := range map[string]string{
 		"bucket":     a.p.BucketID,
 		"client_app": a.p.ClientAppID,
-		"subject":    a.p.Subject,
+		"oid":        a.p.OID,
 		"api_key_id": a.p.APIKeyID, // for the access log; the key itself is never logged
 	} {
 		if v != "" {
@@ -132,7 +132,7 @@ func (a allowed) response() (*authv3.CheckResponse, error) {
 	for _, h := range [][2]string{
 		{HeaderBucket, a.p.BucketID},
 		{HeaderClientApp, a.p.ClientAppID},
-		{HeaderSubject, a.p.Subject},
+		{HeaderOID, a.p.OID},
 		{HeaderMethod, a.method},
 	} {
 		if h[1] != "" {
@@ -204,8 +204,8 @@ func (s *Server) jwtIdentity(md map[string]*structpb.Struct) (identity.Caller, b
 }
 
 func (s *Server) resolveOAuth(ctx context.Context, id identity.Caller) (store.Principal, error) {
-	p, err := s.principals.Get(ctx, "oauth\x00"+id.ClientApp+"\x00"+id.Subject, func(ctx context.Context) (store.Principal, error) {
-		return s.store.ResolveOAuth(ctx, id.ClientApp, id.Subject)
+	p, err := s.principals.Get(ctx, "oauth\x00"+id.ClientApp+"\x00"+id.OID, func(ctx context.Context) (store.Principal, error) {
+		return s.store.ResolveOAuth(ctx, id.ClientApp, id.OID)
 	})
 	switch {
 	case errors.Is(err, store.ErrUnknownClient):
@@ -217,8 +217,8 @@ func (s *Server) resolveOAuth(ctx context.Context, id identity.Caller) (store.Pr
 func (s *Server) authenticate(ctx context.Context, md map[string]*structpb.Struct, headers map[string]string) (store.Principal, string, error) {
 	// OAuth2: jwt_authn validated the token and put its payload in metadata.
 	if id, ok := s.jwtIdentity(md); ok {
-		if id.Subject == "" || id.ClientApp == "" {
-			return store.Principal{}, "", deny(401, "authentication_error", "the access token has no sub or client id claim")
+		if id.OID == "" || id.ClientApp == "" {
+			return store.Principal{}, "", deny(401, "authentication_error", "the access token has no "+identity.OIDClaim+" or client id claim")
 		}
 		p, err := s.resolveOAuth(ctx, id)
 		return p, MethodOAuth2, err

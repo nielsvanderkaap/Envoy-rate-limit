@@ -5,14 +5,14 @@ meta {
 }
 
 get {
-  url: {{idpUrl}}/token?client_id=batch-app&sub=svc-1
+  url: {{idpUrl}}/token?client_id=batch-app&oid=svc-1
   body: none
   auth: none
 }
 
 params:query {
   client_id: batch-app
-  sub: svc-1
+  oid: svc-1
 }
 
 script:post-response {

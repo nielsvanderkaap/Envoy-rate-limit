@@ -1,10 +1,14 @@
 // Command fake-idp stands in for the OAuth2 authorization server in the local test setup.
 // It serves a JWKS and mints RS256 access tokens on request:
 //
-//	GET /token?client_id=chat-app&sub=alice[&roles=Gateway.Admin][&groups=g1,g2][&groups_overage=1][&aud=...][&ttl=3600]
+//	GET /token?client_id=chat-app&oid=alice[&roles=Gateway.Admin][&groups=g1,g2][&groups_overage=1][&aud=...][&ttl=3600]
 //
 // groups_overage=1 leaves the groups claim out and points to Microsoft Graph instead,
 // like Entra ID for a user in more than 200 groups.
+//
+// Like Entra ID, the user is the oid claim (the object ID, here whatever you pass as
+// oid) and sub is pairwise: a hash of the user and the client application, different
+// in each one. The gateway must identify users by oid, never by sub.
 //
 // For the portal (a browser app) it is also a minimal OpenID Connect provider:
 // discovery, the authorization code flow with PKCE (S256 only) on a sign-in form
@@ -65,7 +69,7 @@ type server struct {
 }
 
 type user struct {
-	Sub    string
+	OID    string // the user's object ID: the oid claim
 	Name   string
 	Roles  []string
 	Groups []string // like Entra's groups claim: group object IDs
@@ -144,7 +148,7 @@ func (s *server) testToken(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		ttl = 3600
 	}
-	u := user{Sub: q.Get("sub"), Roles: list(q.Get("roles")), Groups: list(q.Get("groups")), GroupsOverage: q.Get("groups_overage") == "1"}
+	u := user{OID: q.Get("oid"), Roles: list(q.Get("roles")), Groups: list(q.Get("groups")), GroupsOverage: q.Get("groups_overage") == "1"}
 	signed, err := s.accessToken(q.Get("client_id"), u,
 		cmpOr(q.Get("aud"), audience), "", time.Duration(ttl)*time.Second)
 	if err != nil {
@@ -159,7 +163,8 @@ func (s *server) accessToken(clientID string, u user, aud, scope string, ttl tim
 	claims := jwt.MapClaims{
 		"iss": issuer,
 		"aud": aud,
-		"sub": u.Sub,
+		"oid": u.OID,
+		"sub": pairwiseSub(u.OID, clientID),
 		"iat": now.Unix(),
 		"exp": now.Add(ttl).Unix(),
 	}
@@ -172,7 +177,7 @@ func (s *server) accessToken(clientID string, u user, aud, scope string, ttl tim
 	if u.GroupsOverage {
 		claims["_claim_names"] = map[string]string{"groups": "src1"}
 		claims["_claim_sources"] = map[string]any{"src1": map[string]string{
-			"endpoint": "https://graph.microsoft.com/v1.0/users/" + u.Sub + "/getMemberObjects"}}
+			"endpoint": "https://graph.microsoft.com/v1.0/users/" + u.OID + "/getMemberObjects"}}
 	} else if len(u.Groups) > 0 {
 		claims["groups"] = u.Groups
 	}
@@ -197,7 +202,7 @@ var signInPage = template.Must(template.New("").Parse(`<!DOCTYPE html>
 {{if .Error}}<p><strong>{{.Error}}</strong></p>{{end}}
 <form method="post" action="/authorize">
 {{range $k, $v := .Params}}<input type="hidden" name="{{$k}}" value="{{$v}}">{{end}}
-<p><label>User (sub) <input name="sub" value="{{.Sub}}" required autofocus></label></p>
+<p><label>User (oid) <input name="oid" value="{{.OID}}" required autofocus></label></p>
 <p><label>Name <input name="name" value="{{.Name}}"></label></p>
 {{range .Roles}}<p><label><input type="checkbox" name="role" value="{{.}}"> {{.}}</label></p>{{end}}
 <p><label>Groups (comma-separated) <input name="groups" value="{{.Groups}}"></label></p>
@@ -235,9 +240,9 @@ func (s *server) authorize(w http.ResponseWriter, r *http.Request) {
 	var u user
 	var signedIn bool
 	if r.Method == http.MethodPost && r.Form.Get("signin") != "" {
-		u = user{Sub: strings.TrimSpace(r.Form.Get("sub")), Name: strings.TrimSpace(r.Form.Get("name")), Roles: r.Form["role"],
+		u = user{OID: strings.TrimSpace(r.Form.Get("oid")), Name: strings.TrimSpace(r.Form.Get("name")), Roles: r.Form["role"],
 			Groups: list(r.Form.Get("groups"))}
-		signedIn = u.Sub != ""
+		signedIn = u.OID != ""
 		if signedIn {
 			s.startSession(w, u)
 		}
@@ -261,7 +266,7 @@ func (s *server) authorize(w http.ResponseWriter, r *http.Request) {
 		// form-action also covers the redirect after the POST, back to the client.
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; form-action 'self' "+s.redirectOrigins()+"; frame-ancestors 'none'")
 		_ = signInPage.Execute(w, map[string]any{"ClientID": p["client_id"], "Params": params, "Roles": formRoles,
-			"Sub": u.Sub, "Name": u.Name, "Groups": strings.Join(u.Groups, ","), "Error": map[bool]string{true: "Enter a user."}[r.Method == http.MethodPost]})
+			"OID": u.OID, "Name": u.Name, "Groups": strings.Join(u.Groups, ","), "Error": map[bool]string{true: "Enter a user."}[r.Method == http.MethodPost]})
 		return
 	}
 
@@ -333,8 +338,8 @@ func (s *server) token(w http.ResponseWriter, r *http.Request) {
 	scopes := strings.Fields(g.Scope)
 	if slices.Contains(scopes, "openid") {
 		now := time.Now()
-		claims := jwt.MapClaims{"iss": issuer, "aud": g.ClientID, "sub": g.Sub, "iat": now.Unix(), "exp": now.Add(accessTTL).Unix(),
-			"name": cmpOr(g.Name, g.Sub), "preferred_username": g.Sub}
+		claims := jwt.MapClaims{"iss": issuer, "aud": g.ClientID, "sub": pairwiseSub(g.OID, g.ClientID), "oid": g.OID,
+			"iat": now.Unix(), "exp": now.Add(accessTTL).Unix(), "name": cmpOr(g.Name, g.OID), "preferred_username": g.OID}
 		if g.Nonce != "" {
 			claims["nonce"] = g.Nonce
 		}
@@ -366,6 +371,13 @@ func (s *server) logout(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	_, _ = w.Write([]byte("Signed out of the fake IdP.\n"))
+}
+
+// pairwiseSub is the sub claim, like Entra ID's: unique to the user and the client
+// application, so the same user has another sub in every client application.
+func pairwiseSub(oid, clientID string) string {
+	sum := sha256.Sum256([]byte(clientID + "\x00" + oid))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
 func pkceMatches(verifier, challenge string) bool {

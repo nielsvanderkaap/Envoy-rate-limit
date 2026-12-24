@@ -251,17 +251,17 @@ function LimitsDialog({
   )
 }
 
-type KeyFilter = { kind: 'all' } | { kind: 'client' } | { kind: 'user'; subject: string }
+type KeyFilter = { kind: 'all' } | { kind: 'client' } | { kind: 'user'; oid: string }
 
 function ClientKeys({ clientId }: { clientId: string }) {
   const { api } = useSession()
   const [filter, setFilter] = useState<KeyFilter>({ kind: 'all' })
-  const [subjectInput, setSubjectInput] = useState('')
+  const [oidInput, setOidInput] = useState('')
   const keys = useLoad(
     () =>
       api.clientKeys(clientId, {
         clientOnly: filter.kind === 'client',
-        subject: filter.kind === 'user' ? filter.subject : undefined,
+        oid: filter.kind === 'user' ? filter.oid : undefined,
       }),
     [api, clientId, filter],
   )
@@ -286,8 +286,8 @@ function ClientKeys({ clientId }: { clientId: string }) {
         className="filters"
         onSubmit={(e) => {
           e.preventDefault()
-          const s = subjectInput.trim()
-          setFilter(s ? { kind: 'user', subject: s } : { kind: 'all' })
+          const s = oidInput.trim()
+          setFilter(s ? { kind: 'user', oid: s } : { kind: 'all' })
         }}
       >
         <label className="inline">
@@ -300,10 +300,10 @@ function ClientKeys({ clientId }: { clientId: string }) {
         <label className="inline">
           User
           <input
-            value={subjectInput}
-            onChange={(e) => setSubjectInput(e.target.value)}
-            placeholder="sub"
-            aria-label="Filter by user (sub)"
+            value={oidInput}
+            onChange={(e) => setOidInput(e.target.value)}
+            placeholder="object ID (oid)"
+            aria-label="Filter by user (object ID)"
             autoComplete="off"
             spellCheck={false}
           />

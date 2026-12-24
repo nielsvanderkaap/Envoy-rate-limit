@@ -22,7 +22,7 @@ browser ──► identity provider: sign-in (redirect), discovery and token end
 
 ## Which API keys a user manages
 
-When users create a key, they pick the client application it is for: any registered client application whose self-service group they are in (the `self_service_clients` of `GET /v1/me`). The key belongs to **their bucket in that client application** and counts against the limits configured for it, the same bucket as their own sign-ins to it: `sub` identifies the user in every client application. **My API keys** lists their keys in all of those client applications.
+When users create a key, they pick the client application it is for: any registered client application whose self-service group they are in (the `self_service_clients` of `GET /v1/me`). The key belongs to **their bucket in that client application** and counts against the limits configured for it, the same bucket as their own sign-ins to it: `oid` (their Entra object ID) identifies the user in every client application. **My API keys** lists their keys in all of those client applications.
 
 To let users create keys for a client application:
 
@@ -31,7 +31,7 @@ To let users create keys for a client application:
 
 The portal's own client ID (`client_id` locally, `azp` on Entra ID) only needs to be registered with a self-service group if users should also be able to pick the portal itself.
 
-Administrators can still create keys in any client application, for a user (by `sub`) or for the application itself.
+Administrators can still create keys in any client application, for a user (by object ID, `oid`) or for the application itself.
 
 ## Sign-in and browser security
 

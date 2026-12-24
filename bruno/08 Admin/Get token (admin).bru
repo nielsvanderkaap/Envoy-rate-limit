@@ -5,14 +5,14 @@ meta {
 }
 
 get {
-  url: {{idpUrl}}/token?client_id=admin-portal&sub=bruno-admin&roles=Gateway.Admin
+  url: {{idpUrl}}/token?client_id=admin-portal&oid=bruno-admin&roles=Gateway.Admin
   body: none
   auth: none
 }
 
 params:query {
   client_id: admin-portal
-  sub: bruno-admin
+  oid: bruno-admin
   roles: Gateway.Admin
 }
 

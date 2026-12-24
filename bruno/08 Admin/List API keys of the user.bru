@@ -5,13 +5,13 @@ meta {
 }
 
 get {
-  url: {{gatewayUrl}}/v1/admin/clients/{{clientId}}/api-keys?subject=bruno-user
+  url: {{gatewayUrl}}/v1/admin/clients/{{clientId}}/api-keys?oid=bruno-user
   body: none
   auth: bearer
 }
 
 params:query {
-  subject: bruno-user
+  oid: bruno-user
 }
 
 auth:bearer {

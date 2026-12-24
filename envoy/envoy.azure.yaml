@@ -81,7 +81,7 @@ static_resources:
               "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
               log_format:
                 omit_empty_values: true
-                # The CEL formatter builds upstream.url and picks user.sub (see the
+                # The CEL formatter builds upstream.url and picks user.id (see the
                 # OTLP record); Envoy only allows string concatenation in CEL when it
                 # is switched on.
                 formatters: &cel_formatters
@@ -96,7 +96,7 @@ static_resources:
                   request.duration_ms: "%DURATION%"
                   client.app_id: "%DYNAMIC_METADATA(envoy.filters.http.ext_authz:client_app)%"
                   client.address: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"
-                  user.sub: &user_sub "%CEL('envoy.filters.http.ext_authz' in metadata.filter_metadata && 'subject' in metadata.filter_metadata['envoy.filters.http.ext_authz'] ? metadata.filter_metadata['envoy.filters.http.ext_authz'].subject : 'envoy.filters.http.jwt_authn' in metadata.filter_metadata ? metadata.filter_metadata['envoy.filters.http.jwt_authn'].jwt_payload.sub : '')%"
+                  user.id: &user_id "%CEL('envoy.filters.http.ext_authz' in metadata.filter_metadata && 'oid' in metadata.filter_metadata['envoy.filters.http.ext_authz'] ? metadata.filter_metadata['envoy.filters.http.ext_authz'].oid : 'envoy.filters.http.jwt_authn' in metadata.filter_metadata ? metadata.filter_metadata['envoy.filters.http.jwt_authn'].jwt_payload.oid : '')%"
                   auth.method: "%DYNAMIC_METADATA(envoy.filters.http.ext_authz:auth_method)%"
                   api_key.id: "%DYNAMIC_METADATA(envoy.filters.http.ext_authz:api_key_id)%"
                   bucket.id: "%DYNAMIC_METADATA(envoy.filters.http.ext_authz:bucket)%"
@@ -142,11 +142,11 @@ static_resources:
                   value: { string_value: "%DYNAMIC_METADATA(envoy.filters.http.ext_authz:client_app)%" }
                 - key: client.address
                   value: { string_value: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%" }
-                # user: the sub claim (for an API key: the sub of the user who created it).
+                # user: the oid claim (for an API key: the oid of the user it belongs to).
                 # From ext_authz on LLM calls; on the admin API and /v1/me (no ext_authz),
-                # or when ext_authz refused an OAuth2 call, the validated token's sub.
-                - key: user.sub
-                  value: { string_value: *user_sub }
+                # or when ext_authz refused an OAuth2 call, the validated token's oid.
+                - key: user.id
+                  value: { string_value: *user_id }
                 - key: auth.method
                   value: { string_value: "%DYNAMIC_METADATA(envoy.filters.http.ext_authz:auth_method)%" }
                 # api-key: the key's ID (api_keys.id), never the key itself.
@@ -253,7 +253,7 @@ static_resources:
                   envoy.filters.http.ratelimit: &no_rate_limit
                     "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimitPerRoute
 
-              # Who the caller is (subject, client application, roles), for the portal.
+              # Who the caller is (oid, client application, roles), for the portal.
               # Any valid access token (jwt_authn); llm-access reads x-jwt-payload.
               # No ext_authz, no rate limit.
               - match: { path: "/v1/me" }

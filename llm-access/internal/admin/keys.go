@@ -20,33 +20,33 @@ import (
 // Administrators manage all of them. A user (without the admin role) manages only
 // their own, in each client application whose self-service group they are a member
 // of: authorized has checked the client application in the path, and ownKeys limits
-// each request to the user's keys. sub identifies the user in every client
+// each request to the user's keys. oid identifies the user in every client
 // application, so a key a user creates in one counts against the same bucket as
 // their own sign-ins to it.
 
-// ownKeys returns the caller's sub when they act as a user, so the request is
+// ownKeys returns the caller's oid when they act as a user, so the request is
 // limited to their own keys, and false for an administrator.
 func ownKeys(r *http.Request) (string, bool) {
 	c, _ := identity.FromContext(r.Context())
 	if c.HasRole(identity.RoleAdmin) {
 		return "", false
 	}
-	return c.Subject, true
+	return c.OID, true
 }
 
-// caller is the sub of whoever makes the request (see authorized).
+// caller is the oid of whoever makes the request (see authorized).
 func caller(r *http.Request) string {
 	c, _ := identity.FromContext(r.Context())
-	return c.Subject
+	return c.OID
 }
 
 type keyRequest struct {
 	Name          string `json:"name"`
 	ExpiresInDays int    `json:"expires_in_days"` // 0 = no expiry
-	// The user (sub) the key is for: it counts against their budget. Empty: a key of
+	// The user (oid) the key is for: it counts against their budget. Empty: a key of
 	// the client application itself, with a budget of its own. For a user: left out
-	// (or their own sub); the key is always theirs.
-	Subject string `json:"subject"`
+	// (or their own oid); the key is always theirs.
+	OID string `json:"oid"`
 }
 
 // validate trims the fields and returns the expiry time (nil: none).
@@ -58,9 +58,9 @@ func (req *keyRequest) validate() (*time.Time, error) {
 	if req.ExpiresInDays < 0 || req.ExpiresInDays > 3650 {
 		return nil, errors.New("expires_in_days must be between 0 and 3650")
 	}
-	req.Subject = strings.TrimSpace(req.Subject)
-	if len(req.Subject) > 200 {
-		return nil, errors.New("subject is at most 200 characters")
+	req.OID = strings.TrimSpace(req.OID)
+	if len(req.OID) > 200 {
+		return nil, errors.New("oid is at most 200 characters")
 	}
 	if req.ExpiresInDays == 0 {
 		return nil, nil
@@ -77,12 +77,12 @@ type createdKey struct {
 }
 
 // listKeys lists the keys of the client application, newest first. Administrators
-// see every key; ?subject=<sub> keeps one user's keys, ?type=client only the client
+// see every key; ?oid=<oid> keeps one user's keys, ?type=client only the client
 // application's own keys. Users see their own keys.
 func (h *Handler) listKeys(w http.ResponseWriter, r *http.Request) {
 	client := r.PathValue("client")
 	q := r.URL.Query()
-	f := store.KeyFilter{Subject: q.Get("subject")}
+	f := store.KeyFilter{OID: q.Get("oid")}
 	switch q.Get("type") {
 	case "":
 	case "client":
@@ -91,12 +91,12 @@ func (h *Handler) listKeys(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, http.StatusBadRequest, "type must be client, or left out")
 		return
 	}
-	if sub, own := ownKeys(r); own {
-		if f.ClientOnly || (f.Subject != "" && f.Subject != sub) {
+	if oid, own := ownKeys(r); own {
+		if f.ClientOnly || (f.OID != "" && f.OID != oid) {
 			httpapi.WriteError(w, http.StatusForbidden, "users can only list their own API keys")
 			return
 		}
-		f.Subject = sub
+		f.OID = oid
 	}
 	if _, err := h.Store.ClientApp(r.Context(), client); err != nil {
 		respond(w, "list keys", 0, nil, err)
@@ -119,12 +119,12 @@ func (h *Handler) createKey(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if sub, own := ownKeys(r); own {
-		if req.Subject != "" && req.Subject != sub {
+	if oid, own := ownKeys(r); own {
+		if req.OID != "" && req.OID != oid {
 			httpapi.WriteError(w, http.StatusForbidden, "users can only create API keys for themselves")
 			return
 		}
-		req.Subject = sub
+		req.OID = oid
 	}
 	switch _, err := h.Store.ClientApp(r.Context(), client); {
 	case errors.Is(err, store.ErrNotFound):
@@ -144,7 +144,7 @@ func (h *Handler) createKey(w http.ResponseWriter, r *http.Request) {
 	sum := sha256.Sum256([]byte(key))
 	k, err := h.Store.CreateAPIKey(r.Context(), store.NewAPIKey{
 		ClientAppID: client,
-		Subject:     req.Subject,
+		OID:         req.OID,
 		CreatedBy:   caller(r),
 		Name:        req.Name,
 		Prefix:      key[:len(authz.APIKeyPrefix)+6],
@@ -161,8 +161,8 @@ func (h *Handler) createKey(w http.ResponseWriter, r *http.Request) {
 
 // revokeKey revokes a key of the client application; a user only their own.
 func (h *Handler) revokeKey(w http.ResponseWriter, r *http.Request) {
-	sub, _ := ownKeys(r)
-	err := h.Store.RevokeAPIKey(r.Context(), r.PathValue("client"), r.PathValue("id"), sub)
+	oid, _ := ownKeys(r)
+	err := h.Store.RevokeAPIKey(r.Context(), r.PathValue("client"), r.PathValue("id"), oid)
 	if errors.Is(err, store.ErrNotFound) {
 		httpapi.WriteError(w, http.StatusNotFound, "no active key with this id")
 		return

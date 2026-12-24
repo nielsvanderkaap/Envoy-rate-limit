@@ -5,14 +5,14 @@ meta {
 }
 
 get {
-  url: {{idpUrl}}/token?client_id={{clientId}}&sub={{rateLimitUser}}
+  url: {{idpUrl}}/token?client_id={{clientId}}&oid={{rateLimitUser}}
   body: none
   auth: none
 }
 
 params:query {
   client_id: {{clientId}}
-  sub: {{rateLimitUser}}
+  oid: {{rateLimitUser}}
 }
 
 script:pre-request {

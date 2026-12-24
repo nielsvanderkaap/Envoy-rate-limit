@@ -29,7 +29,7 @@ export function MyKeys() {
     if (errors.length > 0 && errors.length === results.length) throw new Error(errors.join('; '))
     all.sort((a, b) => b.created_at.localeCompare(a.created_at))
     return { keys: all, errors }
-  }, [api, me.subject, clients.map((c) => c.id).join('\n')])
+  }, [api, me.oid, clients.map((c) => c.id).join('\n')])
   const [creating, setCreating] = useState(false)
   const [created, setCreated] = useState<CreatedKey | null>(null)
   const [revoking, setRevoking] = useState<APIKey | null>(null)
@@ -58,7 +58,7 @@ export function MyKeys() {
           keys={keys.data.keys}
           clients={clients.length > 1 ? clients : undefined}
           showInactive={showInactive}
-          ownSubject={me.subject}
+          ownOid={me.oid}
           onRevoke={setRevoking}
         />
       )}

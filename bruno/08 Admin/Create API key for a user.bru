@@ -17,7 +17,7 @@ auth:bearer {
 body:json {
   {
     "name": "bruno (by admin)",
-    "subject": "bruno-user",
+    "oid": "bruno-user",
     "expires_in_days": 1
   }
 }
@@ -32,12 +32,12 @@ tests {
   test("status 201, for bruno-user", function () {
     expect(res.status).to.equal(201);
     expect(res.body.key).to.match(/^GW_/);
-    expect(res.body.subject).to.equal("bruno-user");
+    expect(res.body.oid).to.equal("bruno-user");
     expect(res.body.created_by).to.equal("bruno-admin");
   });
 }
 
 docs {
   A key for user `bruno-user` of chat-app: it counts against their bucket. Leave out
-  `subject` for a key of the client application itself (its `client` bucket).
+  `oid` for a key of the client application itself (its `client` bucket).
 }

@@ -29,29 +29,29 @@ func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
 
 // Principal is who a request is counted against.
 type Principal struct {
-	BucketID    string // BucketID(ClientAppID, Subject)
+	BucketID    string // BucketID(ClientAppID, OID)
 	ClientAppID string
-	Subject     string // the user (JWT sub, or the user an API key belongs to); empty for a client's API key
+	OID         string // the user (JWT oid, or the user an API key belongs to); empty for a client's API key
 	APIKeyID    string // set when authenticated with an API key
 }
 
 // BucketID is what usage is counted against: a user of a client application, or
-// (subject "") the client application's own API keys. It isn't stored: it is the
+// (oid "") the client application's own API keys. It isn't stored: it is the
 // first 128 bits of a SHA-256 of the two, so the rate limit counters, x-gw-bucket
-// and the access log carry a short id instead of the subject.
-func BucketID(clientAppID, subject string) string {
+// and the access log carry a short id instead of the oid.
+func BucketID(clientAppID, oid string) string {
 	// The length prefix keeps (a:b, c) and (a, b:c) apart.
 	in := fmt.Sprintf("client:%d:%s", len(clientAppID), clientAppID)
-	if subject != "" {
-		in = fmt.Sprintf("user:%d:%s:%s", len(clientAppID), clientAppID, subject)
+	if oid != "" {
+		in = fmt.Sprintf("user:%d:%s:%s", len(clientAppID), clientAppID, oid)
 	}
 	sum := sha256.Sum256([]byte(in))
 	return hex.EncodeToString(sum[:16])
 }
 
-// ResolveOAuth returns the principal of user sub of client application clientID.
+// ResolveOAuth returns the principal of user oid of client application clientID.
 // ErrUnknownClient when the client application isn't registered.
-func (s *Store) ResolveOAuth(ctx context.Context, clientID, sub string) (Principal, error) {
+func (s *Store) ResolveOAuth(ctx context.Context, clientID, oid string) (Principal, error) {
 	var exists bool
 	if err := s.pool.QueryRow(ctx,
 		`select exists (select 1 from client_applications where id = $1)`, clientID).Scan(&exists); err != nil {
@@ -60,26 +60,26 @@ func (s *Store) ResolveOAuth(ctx context.Context, clientID, sub string) (Princip
 	if !exists {
 		return Principal{}, ErrUnknownClient
 	}
-	return Principal{BucketID: BucketID(clientID, sub), ClientAppID: clientID, Subject: sub}, nil
+	return Principal{BucketID: BucketID(clientID, oid), ClientAppID: clientID, OID: oid}, nil
 }
 
 // ResolveAPIKey finds the principal of a valid (not revoked, not expired) API key.
 func (s *Store) ResolveAPIKey(ctx context.Context, keyHash []byte) (Principal, error) {
 	var p Principal
 	err := s.pool.QueryRow(ctx, `
-		select k.id::text, k.client_app_id, coalesce(k.subject, '')
+		select k.id::text, k.client_app_id, coalesce(k.oid, '')
 		  from api_keys k
 		 where k.key_hash = $1
 		   and k.revoked_at is null
 		   and (k.expires_at is null or k.expires_at > now())`, keyHash).
-		Scan(&p.APIKeyID, &p.ClientAppID, &p.Subject)
+		Scan(&p.APIKeyID, &p.ClientAppID, &p.OID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return p, ErrNotFound
 	}
 	if err != nil {
 		return p, err
 	}
-	p.BucketID = BucketID(p.ClientAppID, p.Subject)
+	p.BucketID = BucketID(p.ClientAppID, p.OID)
 	// At most one write per key per minute.
 	_, _ = s.pool.Exec(ctx, `
 		update api_keys set last_used_at = now()
@@ -300,8 +300,8 @@ type APIKey struct {
 	Name        string `json:"name"`
 	Prefix      string `json:"prefix"`
 	ClientAppID string `json:"client_app_id"`
-	// Subject is the user the key belongs to; empty for a key of the client application.
-	Subject    string     `json:"subject,omitempty"`
+	// OID is the user the key belongs to; empty for a key of the client application.
+	OID        string     `json:"oid,omitempty"`
 	CreatedBy  string     `json:"created_by"`
 	CreatedAt  time.Time  `json:"created_at"`
 	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
@@ -309,32 +309,32 @@ type APIKey struct {
 	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
 }
 
-const apiKeyColumns = `id::text, name, prefix, client_app_id, coalesce(subject, ''), created_by,
+const apiKeyColumns = `id::text, name, prefix, client_app_id, coalesce(oid, ''), created_by,
 	created_at, expires_at, revoked_at, last_used_at`
 
-// NewAPIKey is a key to store. Subject is empty for a key of the client application.
+// NewAPIKey is a key to store. OID is empty for a key of the client application.
 type NewAPIKey struct {
-	ClientAppID, Subject, CreatedBy, Name, Prefix string
-	Hash                                          []byte
-	ExpiresAt                                     *time.Time
+	ClientAppID, OID, CreatedBy, Name, Prefix string
+	Hash                                      []byte
+	ExpiresAt                                 *time.Time
 }
 
 func (s *Store) CreateAPIKey(ctx context.Context, n NewAPIKey) (APIKey, error) {
-	var subject *string
-	if n.Subject != "" {
-		subject = &n.Subject
+	var oid *string
+	if n.OID != "" {
+		oid = &n.OID
 	}
 	rows, _ := s.pool.Query(ctx, `
-		insert into api_keys (client_app_id, subject, created_by, name, prefix, key_hash, expires_at)
+		insert into api_keys (client_app_id, oid, created_by, name, prefix, key_hash, expires_at)
 		values ($1, $2, $3, $4, $5, $6, $7)
 		returning `+apiKeyColumns,
-		n.ClientAppID, subject, n.CreatedBy, n.Name, n.Prefix, n.Hash, n.ExpiresAt)
+		n.ClientAppID, oid, n.CreatedBy, n.Name, n.Prefix, n.Hash, n.ExpiresAt)
 	return collectOne(rows, pgx.RowToStructByPos[APIKey])
 }
 
 // KeyFilter narrows ClientAPIKeys. Zero values match everything.
 type KeyFilter struct {
-	Subject    string // only this user's keys
+	OID        string // only this user's keys
 	ClientOnly bool   // only the client application's own keys
 }
 
@@ -343,19 +343,19 @@ func (s *Store) ClientAPIKeys(ctx context.Context, clientID string, f KeyFilter)
 	rows, _ := s.pool.Query(ctx, `
 		select `+apiKeyColumns+` from api_keys
 		 where client_app_id = $1
-		   and ($2 = '' or subject = $2)
-		   and (not $3 or subject is null)
-		 order by created_at desc`, clientID, f.Subject, f.ClientOnly)
+		   and ($2 = '' or oid = $2)
+		   and (not $3 or oid is null)
+		 order by created_at desc`, clientID, f.OID, f.ClientOnly)
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[APIKey])
 }
 
-// RevokeAPIKey revokes a key of a client application; with subject, only if it is
+// RevokeAPIKey revokes a key of a client application; with oid, only if it is
 // that user's. ErrNotFound if there is no such active key.
-func (s *Store) RevokeAPIKey(ctx context.Context, clientID, id, subject string) error {
+func (s *Store) RevokeAPIKey(ctx context.Context, clientID, id, oid string) error {
 	return affected(s.pool.Exec(ctx, `
 		update api_keys set revoked_at = now()
-		 where client_app_id = $1 and id::text = $2 and ($3 = '' or subject = $3) and revoked_at is null`,
-		clientID, id, subject))
+		 where client_app_id = $1 and id::text = $2 and ($3 = '' or oid = $3) and revoked_at is null`,
+		clientID, id, oid))
 }
 
 // --- helpers ------------------------------------------------------------------
