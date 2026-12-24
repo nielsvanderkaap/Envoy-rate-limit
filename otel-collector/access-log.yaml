@@ -20,11 +20,25 @@ processors:
       - delete_key(log.attributes, "api_key.id") where log.attributes["api_key.id"] == "-"
       - delete_key(log.attributes, "bucket.id") where log.attributes["bucket.id"] == "-"
       - delete_key(log.attributes, "gen_ai.request.model") where log.attributes["gen_ai.request.model"] == "-"
+      - delete_key(log.attributes, "gen_ai.request.body") where log.attributes["gen_ai.request.body"] == "-" or log.attributes["gen_ai.request.body"] == ""
       - delete_key(log.attributes, "gen_ai.usage.total_tokens") where log.attributes["gen_ai.usage.total_tokens"] == "-"
+      - delete_key(log.attributes, "gen_ai.limit.user_tokens_month") where log.attributes["gen_ai.limit.user_tokens_month"] == "-"
+      - delete_key(log.attributes, "gen_ai.limit.client_tokens_month") where log.attributes["gen_ai.limit.client_tokens_month"] == "-"
+      - delete_key(log.attributes, "gen_ai.limit.global_tokens_month") where log.attributes["gen_ai.limit.global_tokens_month"] == "-"
+      - delete_key(log.attributes, "gen_ai.ratelimit.limit") where log.attributes["gen_ai.ratelimit.limit"] == "-"
+      - delete_key(log.attributes, "gen_ai.ratelimit.remaining") where log.attributes["gen_ai.ratelimit.remaining"] == "-"
+      - delete_key(log.attributes, "gen_ai.ratelimit.reset") where log.attributes["gen_ai.ratelimit.reset"] == "-"
       - delete_key(log.attributes, "envoy.response_flags") where log.attributes["envoy.response_flags"] == "-"
       - delete_key(log.attributes, "request.id") where log.attributes["request.id"] == "-"
       - delete_key(log.attributes, "upstream.url") where log.attributes["upstream.url"] == "-" or log.attributes["upstream.url"] == ""
       - set(log.attributes["gen_ai.usage.total_tokens"], Int(log.attributes["gen_ai.usage.total_tokens"])) where log.attributes["gen_ai.usage.total_tokens"] != nil
+      - set(log.attributes["gen_ai.limit.user_tokens_month"], Int(log.attributes["gen_ai.limit.user_tokens_month"])) where log.attributes["gen_ai.limit.user_tokens_month"] != nil
+      - set(log.attributes["gen_ai.limit.client_tokens_month"], Int(log.attributes["gen_ai.limit.client_tokens_month"])) where log.attributes["gen_ai.limit.client_tokens_month"] != nil
+      - set(log.attributes["gen_ai.limit.global_tokens_month"], Int(log.attributes["gen_ai.limit.global_tokens_month"])) where log.attributes["gen_ai.limit.global_tokens_month"] != nil
+      - set(log.attributes["gen_ai.ratelimit.limit"], Int(log.attributes["gen_ai.ratelimit.limit"])) where log.attributes["gen_ai.ratelimit.limit"] != nil
+      - set(log.attributes["gen_ai.ratelimit.remaining"], Int(log.attributes["gen_ai.ratelimit.remaining"])) where log.attributes["gen_ai.ratelimit.remaining"] != nil
+      - set(log.attributes["gen_ai.ratelimit.reset"], Int(log.attributes["gen_ai.ratelimit.reset"])) where log.attributes["gen_ai.ratelimit.reset"] != nil
+      - set(log.attributes["gen_ai.usage.tokens_month_consumed"], Int(log.attributes["gen_ai.ratelimit.limit"]) - Int(log.attributes["gen_ai.ratelimit.remaining"])) where log.attributes["gen_ai.ratelimit.limit"] != nil and log.attributes["gen_ai.ratelimit.remaining"] != nil
       - set(log.attributes["request.duration_ms"], Int(log.attributes["request.duration_ms"])) where log.attributes["request.duration_ms"] != nil
       - set(log.attributes["http.response.status_code"], Int(log.attributes["http.response.status_code"])) where log.attributes["http.response.status_code"] != nil
       - set(log.observed_time, Now()) where log.observed_time_unix_nano == 0

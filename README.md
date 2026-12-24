@@ -29,7 +29,7 @@ client ──► Envoy ───────────────────
 | **Client application** | An OAuth2 client (`client_id` claim, or `azp`). Token budgets are configured per client application and model. Its `self_service_group` names the group whose members may manage their own API keys in it. |
 | **Bucket** | What usage is counted against: each user of a client application (`client_id`, `oid`), and the client application's own API keys. Users aren't stored or registered: every user of a registered client application has a bucket. Its id is derived, not stored: the first 128 bits of a SHA-256 of the client application and the `oid` (`store.BucketID`), so the rate limit counters, `x-gw-bucket` and the access log carry a short id instead of the `oid`. |
 | **API key** | Belongs to a user (counted against their bucket, so OAuth2 calls and API key calls share the same budget) or to a client application itself (counted against the client application's own bucket). Users create their own (self-service), in each client application whose `self_service_group` they are in; administrators create them for anyone. Every key starts with `GW_` and is only accepted as `Authorization: Bearer GW_…`. Only the SHA-256 of the key is stored. |
-| **Model limits** | One row in `model_limits` per `(client_app, model)` with two monthly token budgets: **`bucket_tokens`** for each bucket (each user's, and the client application's own) and **`client_tokens`** for all buckets of the client application together. Either can be empty (no budget of that kind). A row without a model (`model` null; `*` in the admin API) covers every registered model without its own budget of that kind, as one shared budget. A model with neither its own row nor a `*` row is refused with 403. `model` references `models`, so deleting a model deletes its limits. |
+| **Model limits** | One row in `model_limits` per `(client_app, model)` with two monthly token budgets: **`user_tokens`** for each bucket (each user's, and the client application's own) and **`client_tokens`** for all buckets of the client application together. Either can be empty (no budget of that kind). A row without a model (`model` null; `*` in the admin API) covers every registered model without its own budget of that kind, as one shared budget. A model with neither its own row nor a `*` row is refused with 403. `model` references `models`, so deleting a model deletes its limits. |
 | **Role and groups** | `Gateway.Admin` in the access token's `roles` claim (an Entra app role) may use the admin API. Members of a client application's self-service group (the token's `groups` claim) may manage their own API keys in it. API keys have no roles or groups. |
 
 A request must pass every budget that applies: the bucket's, the client application's and the model's global budget.
@@ -88,11 +88,11 @@ DELETE /v1/admin/clients/{client}   → 204; also removes its API keys and limit
 
 ```http
 GET    /v1/admin/clients/{client}/limits
-PUT    /v1/admin/clients/{client}/limits/{model}   {"bucket_tokens": 2000000, "client_tokens": 50000000}
+PUT    /v1/admin/clients/{client}/limits/{model}   {"user_tokens": 2000000, "client_tokens": 50000000}
 DELETE /v1/admin/clients/{client}/limits/{model}   → 204; takes the model away from the client (unless '*' covers it)
 ```
 
-`PUT` replaces the token budgets of that client application for that model, per calendar month; give at least one. `bucket_tokens` applies to each bucket: each user's, and the client application's own. `client_tokens` is all buckets of the client application together. The model must be registered first.
+`PUT` replaces the token budgets of that client application for that model, per calendar month; give at least one. `user_tokens` applies to each bucket: each user's, and the client application's own. `client_tokens` is all buckets of the client application together. The model must be registered first.
 
 **API keys** of a client application's users, and of the client application itself:
 
@@ -138,14 +138,14 @@ When a user creates a key in the portal, they pick the client application it is 
 
 All budgets are **tokens per calendar month**. They reset on the 1st at 00:00 UTC.
 
-ext_authz returns, besides the identity, one entry per configured budget. A **slot** is `tokens_month` (per bucket), `client_tokens_month` (per client application) or `global_tokens_month` (per model):
+ext_authz returns, besides the identity, one entry per configured budget. A **slot** is `user_tokens_month` (per bucket), `client_tokens_month` (per client application) or `global_tokens_month` (per model):
 
 ```json
 "bucket": "…", "client_app": "chat-app",
 "model": "gpt-4o", "client_model": "*", "requested_model": "gpt-4o",
-"rl_slot":  { "tokens_month": "tokens_month", "client_tokens_month": "client_tokens_month",
+"rl_slot":  { "user_tokens_month": "user_tokens_month", "client_tokens_month": "client_tokens_month",
               "global_tokens_month": "global_tokens_month" },
-"rl_limit": { "tokens_month":        { "requests_per_unit": 1000,     "unit": "MONTH" },
+"rl_limit": { "user_tokens_month":   { "requests_per_unit": 1000,     "unit": "MONTH" },
               "client_tokens_month": { "requests_per_unit": 50000,    "unit": "MONTH" },
               "global_tokens_month": { "requests_per_unit": 10000000, "unit": "MONTH" } }
 ```
@@ -156,16 +156,16 @@ ext_authz returns, besides the identity, one entry per configured budget. A **sl
 
 | Rule | Descriptor | Hits | Effect |
 |---|---|---|---|
-| `tokens_month`, check | `bucket, model, limit=tokens_month` + override `rl_limit.tokens_month` | 0 | Check only: rejected once the counter is over the budget. |
-| `tokens_month`, stream done | same | `total_tokens` | Adds the real usage to the same counter. Never blocks this request. |
+| `user_tokens_month`, check | `bucket, model, limit=user_tokens_month` + override `rl_limit.user_tokens_month` | 0 | Check only: rejected once the counter is over the budget. |
+| `user_tokens_month`, stream done | same | `total_tokens` | Adds the real usage to the same counter. Never blocks this request. |
 | `client_tokens_month`, check / stream done | `client_app, model=<client_model>, limit=client_tokens_month` | 0 / `total_tokens` | The same for all buckets of the client application together. |
 | `global_tokens_month`, check / stream done | `model=<requested_model>, limit=global_tokens_month` | 0 / `total_tokens` | The same for all client applications together. |
 
 How the rules and the server handle this:
-- **Unconfigured slots are skipped.** A budget that isn't configured has no `rl_slot.<slot>` value, so Envoy doesn't generate that descriptor. A client app with only `bucket_tokens` gets no client-level counter.
+- **Unconfigured slots are skipped.** A budget that isn't configured has no `rl_slot.<slot>` value, so Envoy doesn't generate that descriptor. A client app with only `user_tokens` gets no client-level counter.
 - **Overrides work without server config.** The rate limit server applies the override even though `envoy/ratelimit/llm.yaml` has no descriptors; only the domain must exist.
 - **Calendar months need a server setting.** The server only treats `MONTH` as a calendar month with `USE_CALENDAR_MONTH_RATE_LIMIT=true`. Without it, `MONTH` is a rolling 30-day window aligned to the Unix epoch, which doesn't match calendar months.
-- **Counter keys.** The Redis key is built from the descriptor entries and the start of the month, e.g. `llm_bucket_<id>_model_gpt-4o_limit_tokens_month_1796083200` (2026-12-01), `llm_client_app_chat-app_model_gpt-4o_limit_client_tokens_month_…` and `llm_model_gpt-4o_limit_global_tokens_month_…`. It expires when the month ends. It doesn't include the limit value, so changing a limit mid-month keeps the current count.
+- **Counter keys.** The Redis key is built from the descriptor entries and the start of the month, e.g. `llm_bucket_<id>_model_gpt-4o_limit_user_tokens_month_1796083200` (2026-12-01), `llm_client_app_chat-app_model_gpt-4o_limit_client_tokens_month_…` and `llm_model_gpt-4o_limit_global_tokens_month_…`. It expires when the month ends. It doesn't include the limit value, so changing a limit mid-month keeps the current count.
 
 ## Configure
 
@@ -182,7 +182,7 @@ insert into client_applications (id, name, self_service_group)
 -- tokens per month on gpt-4o: 2,000,000 per bucket, 20,000,000 for all of
 -- chat-app's buckets together; every other registered model (null model = `*`):
 -- 1,000,000 per bucket, one budget for all of them
-insert into model_limits (client_app_id, model, bucket_tokens, client_tokens) values
+insert into model_limits (client_app_id, model, user_tokens, client_tokens) values
   ('chat-app', 'gpt-4o', 2000000, 20000000),
   ('chat-app', null,     1000000, null);
 ```
@@ -241,7 +241,13 @@ Envoy writes one OTLP log record per request, including requests that are refuse
 | `api_key.id` | `api_keys.id` of the key used. The key itself is never logged. | ext_authz `api_key_id` |
 | `bucket.id` | bucket the request counts against | ext_authz |
 | `gen_ai.request.model` | model from the request body | `json_to_metadata` |
+| `gen_ai.request.body` | full request body as a string | Envoy Lua filter (`llm.request.body` dynamic metadata) |
 | `gen_ai.usage.total_tokens` | int, `usage.total_tokens` from the last SSE event | `sse_to_metadata` |
+| `gen_ai.limit.user_tokens_month` | int, monthly user budget used for this request's rate-limit descriptor (`rl_limit.user_tokens_month.requests_per_unit`) | ext_authz |
+| `gen_ai.limit.client_tokens_month` | int, monthly client-application budget (`rl_limit.client_tokens_month.requests_per_unit`) | ext_authz |
+| `gen_ai.limit.global_tokens_month` | int, monthly global model budget (`rl_limit.global_tokens_month.requests_per_unit`) | ext_authz |
+| `gen_ai.ratelimit.limit`, `gen_ai.ratelimit.remaining`, `gen_ai.ratelimit.reset` | int, current `x-ratelimit-*` values on the response (limit, remaining tokens in the current window, seconds to reset) | Envoy rate limit filter response headers |
+| `gen_ai.usage.tokens_month_consumed` | int, current consumed tokens in the window (`gen_ai.ratelimit.limit - gen_ai.ratelimit.remaining`) | OpenTelemetry Collector transform |
 | `http.request.method`, `url.path`, `http.response.status_code`, `envoy.response_flags`, `request.id` | request details | Envoy |
 | `upstream.url` | full URL the request was forwarded to: scheme, the `Host` header Envoy sent (for a model, the Foundry resource) and the rewritten path with its query string. Left out when nothing was forwarded. | Envoy (CEL) |
 

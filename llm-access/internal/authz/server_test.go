@@ -121,14 +121,14 @@ func TestRateLimitMetadata(t *testing.T) {
 		Global: &global,
 	})
 	wantSlots := map[string]any{
-		"tokens_month":        "tokens_month",
+		"user_tokens_month":   "user_tokens_month",
 		"client_tokens_month": "client_tokens_month",
 		"global_tokens_month": "global_tokens_month",
 	}
 	if !reflect.DeepEqual(slots, wantSlots) {
 		t.Fatalf("slots = %v", slots)
 	}
-	for slot, n := range map[string]float64{"tokens_month": 1000, "client_tokens_month": 5000, "global_tokens_month": 4294967295} {
+	for slot, n := range map[string]float64{"user_tokens_month": 1000, "client_tokens_month": 5000, "global_tokens_month": 4294967295} {
 		o := overrides[slot].(map[string]any)
 		if o["requests_per_unit"] != n || o["unit"] != "MONTH" {
 			t.Errorf("%s: %v", slot, o)

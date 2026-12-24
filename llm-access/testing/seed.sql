@@ -19,8 +19,8 @@ insert into models (id, description) values
     ('gpt-4o-mini', 'GPT-4o mini'),
     ('gpt-4.1',     'GPT-4.1');
 
--- Token budgets per bucket, per month.
-insert into model_limits (client_app_id, model, bucket_tokens) values
+-- Token budgets per user bucket, per month.
+insert into model_limits (client_app_id, model, user_tokens) values
     -- chat-app on gpt-4o: 1000 tokens per bucket
     ('chat-app',       'gpt-4o',      1000),
     -- chat-app on any other registered model (null model): one shared budget

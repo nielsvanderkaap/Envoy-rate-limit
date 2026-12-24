@@ -102,6 +102,12 @@ static_resources:
                   bucket.id: "%DYNAMIC_METADATA(envoy.filters.http.ext_authz:bucket)%"
                   gen_ai.request.model: "%DYNAMIC_METADATA(envoy.filters.http.ext_authz:requested_model)%"
                   gen_ai.usage.total_tokens: "%DYNAMIC_METADATA(llm.usage:total_tokens)%"
+                  gen_ai.limit.user_tokens_month: "%DYNAMIC_METADATA(envoy.filters.http.ext_authz:rl_limit:user_tokens_month:requests_per_unit)%"
+                  gen_ai.limit.client_tokens_month: "%DYNAMIC_METADATA(envoy.filters.http.ext_authz:rl_limit:client_tokens_month:requests_per_unit)%"
+                  gen_ai.limit.global_tokens_month: "%DYNAMIC_METADATA(envoy.filters.http.ext_authz:rl_limit:global_tokens_month:requests_per_unit)%"
+                  gen_ai.ratelimit.limit: "%RESP(X-RATELIMIT-LIMIT)%"
+                  gen_ai.ratelimit.remaining: "%RESP(X-RATELIMIT-REMAINING)%"
+                  gen_ai.ratelimit.reset: "%RESP(X-RATELIMIT-RESET)%"
                   http.request.method: "%REQ(:METHOD)%"
                   url.path: "%REQ(X-ENVOY-ORIGINAL-PATH?:PATH)%"
                   upstream.url: "%CEL(upstream.address != '' ? (has(upstream.tls_version) && upstream.tls_version != '' ? 'https://' : 'http://') + request.host + request.path : '')%"
@@ -159,6 +165,18 @@ static_resources:
                 # consumed tokens: usage.total_tokens from the last SSE event.
                 - key: gen_ai.usage.total_tokens
                   value: { string_value: "%DYNAMIC_METADATA(llm.usage:total_tokens)%" }
+                - key: gen_ai.limit.user_tokens_month
+                  value: { string_value: "%DYNAMIC_METADATA(envoy.filters.http.ext_authz:rl_limit:user_tokens_month:requests_per_unit)%" }
+                - key: gen_ai.limit.client_tokens_month
+                  value: { string_value: "%DYNAMIC_METADATA(envoy.filters.http.ext_authz:rl_limit:client_tokens_month:requests_per_unit)%" }
+                - key: gen_ai.limit.global_tokens_month
+                  value: { string_value: "%DYNAMIC_METADATA(envoy.filters.http.ext_authz:rl_limit:global_tokens_month:requests_per_unit)%" }
+                - key: gen_ai.ratelimit.limit
+                  value: { string_value: "%RESP(X-RATELIMIT-LIMIT)%" }
+                - key: gen_ai.ratelimit.remaining
+                  value: { string_value: "%RESP(X-RATELIMIT-REMAINING)%" }
+                - key: gen_ai.ratelimit.reset
+                  value: { string_value: "%RESP(X-RATELIMIT-RESET)%" }
                 - key: http.request.method
                   value: { string_value: "%REQ(:METHOD)%" }
                 # url.path: as the client sent it (before the rewrite to the provider's path).
@@ -191,7 +209,7 @@ static_resources:
                   # a request. Each is checked before the request goes upstream (0 hits)
                   # and charged with usage.total_tokens when the stream completes. The
                   # descriptors are
-                  #   bucket=<bucket> model=<model or *> limit=tokens_month
+                  #   bucket=<bucket> model=<model or *> limit=user_tokens_month
                   #   client_app=<client app> model=<model or *> limit=client_tokens_month
                   #   model=<model> limit=global_tokens_month
                   # and each carries its budget from ext_authz metadata as a limit override
@@ -199,22 +217,22 @@ static_resources:
                   # configured budgets; without it the descriptor isn't generated. The rate
                   # limit server keys its counter on the descriptor + month.
                   rate_limits:
-                  # Bucket tokens, check: 0 hits, passes while the counter is not over the budget.
+                  # User tokens, check: 0 hits, passes while the counter is not over the budget.
                   - actions:
                     - &bucket { metadata: { descriptor_key: bucket, metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: bucket } ] } } }
                     - &model  { metadata: { descriptor_key: model,  metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: model } ] } } }
-                    - &tokens_slot { metadata: { descriptor_key: limit, metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: rl_slot }, { key: tokens_month } ] } } }
-                    limit: &tokens_limit { dynamic_metadata: { metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: rl_limit }, { key: tokens_month } ] } } }
+                    - &user_tokens_slot { metadata: { descriptor_key: limit, metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: rl_slot }, { key: user_tokens_month } ] } } }
+                    limit: &user_tokens_limit { dynamic_metadata: { metadata_key: { key: envoy.filters.http.ext_authz, path: [ { key: rl_limit }, { key: user_tokens_month } ] } } }
                     hits_addend: { number: 0 }
 
-                  # Bucket tokens, charge: when the stream completes, add usage.total_tokens from
+                  # User tokens, charge: when the stream completes, add usage.total_tokens from
                   # the last SSE event to the same counter. Fire-and-forget.
                   - apply_on_stream_done: true
                     actions:
                     - *bucket
                     - *model
-                    - *tokens_slot
-                    limit: *tokens_limit
+                    - *user_tokens_slot
+                    limit: *user_tokens_limit
                     hits_addend: { format: "%DYNAMIC_METADATA(llm.usage:total_tokens)%" }
 
                   # Client application tokens (all its buckets together): check and charge.
@@ -393,6 +411,23 @@ static_resources:
                     requirements:
                     - provider_name: idp
                     - allow_missing: {}
+
+          - name: envoy.filters.http.lua
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
+              default_source_code:
+                inline_string: |
+                  function envoy_on_request(handle)
+                    local body = handle:body(true)
+                    if body == nil then
+                      return
+                    end
+                    local text = body:getBytes(0, body:length())
+                    if text == "" then
+                      return
+                    end
+                    handle:streamInfo():dynamicMetadata():set("llm.request", "body", text)
+                  end
 
           - name: envoy.filters.http.ext_authz
             typed_config:

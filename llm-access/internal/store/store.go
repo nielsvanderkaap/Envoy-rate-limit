@@ -138,7 +138,7 @@ func (s *Store) ModelAccess(ctx context.Context, clientAppID, model string) (Mod
 
 // pickBudgets takes each kind of budget from the model's own row, or else from the
 // '*' row.
-func pickBudgets(rows []ModelLimits, model string) (bucket, client *Budget) {
+func pickBudgets(rows []ModelLimits, model string) (user, client *Budget) {
 	pick := func(tokens func(ModelLimits) *int64) *Budget {
 		for _, m := range []string{model, "*"} {
 			for _, r := range rows {
@@ -149,7 +149,7 @@ func pickBudgets(rows []ModelLimits, model string) (bucket, client *Budget) {
 		}
 		return nil
 	}
-	return pick(func(r ModelLimits) *int64 { return r.BucketTokens }),
+	return pick(func(r ModelLimits) *int64 { return r.UserTokens }),
 		pick(func(r ModelLimits) *int64 { return r.ClientTokens })
 }
 
@@ -249,12 +249,12 @@ func (s *Store) DeleteClientApp(ctx context.Context, id string) error {
 // for '*'. nil: no budget of that kind.
 type ModelLimits struct {
 	Model        string `json:"model"`
-	BucketTokens *int64 `json:"bucket_tokens,omitempty"` // per bucket
+	UserTokens   *int64 `json:"user_tokens,omitempty"` // per user budget bucket
 	ClientTokens *int64 `json:"client_tokens,omitempty"` // all buckets together
 }
 
 // limitColumns read a model_limits row as ModelLimits: a null model is '*'.
-const limitColumns = `coalesce(model, '*'), bucket_tokens, client_tokens`
+const limitColumns = `coalesce(model, '*'), user_tokens, client_tokens`
 
 func (s *Store) ClientLimits(ctx context.Context, clientID string) ([]ModelLimits, error) {
 	rows, _ := s.pool.Query(ctx, `
@@ -267,11 +267,11 @@ func (s *Store) ClientLimits(ctx context.Context, clientID string) ([]ModelLimit
 // ErrUnknownClient or ErrUnknownModel when either isn't registered.
 func (s *Store) PutClientLimits(ctx context.Context, clientID string, ml ModelLimits) error {
 	_, err := s.pool.Exec(ctx, `
-		insert into model_limits (client_app_id, model, bucket_tokens, client_tokens)
+		insert into model_limits (client_app_id, model, user_tokens, client_tokens)
 		values ($1, nullif($2, '*'), $3, $4)
 		on conflict (client_app_id, model) do update
-		   set bucket_tokens = excluded.bucket_tokens, client_tokens = excluded.client_tokens`,
-		clientID, ml.Model, ml.BucketTokens, ml.ClientTokens)
+		   set user_tokens = excluded.user_tokens, client_tokens = excluded.client_tokens`,
+		clientID, ml.Model, ml.UserTokens, ml.ClientTokens)
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "23503" { // foreign_key_violation
 		switch pgErr.ConstraintName {

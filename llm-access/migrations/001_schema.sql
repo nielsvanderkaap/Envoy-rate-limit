@@ -51,7 +51,7 @@ create table models (
 );
 
 -- Monthly token budgets per client application and model, per calendar month (UTC):
--- bucket_tokens for each bucket of the client application (each user, and the
+-- user_tokens for each bucket of the client application (each user, and the
 -- client application's own keys), client_tokens for all of them together. null: no
 -- budget of that kind. A null model (shown as '*' in the admin API) covers every
 -- registered model without its own budget of that kind, as one shared budget. A
@@ -60,8 +60,8 @@ create table models (
 create table model_limits (
     client_app_id  text not null references client_applications(id) on delete cascade,
     model          text references models(id) on delete cascade,  -- null = every model ('*')
-    bucket_tokens  bigint check (bucket_tokens between 0 and 4294967295),
+    user_tokens    bigint check (user_tokens between 0 and 4294967295),
     client_tokens  bigint check (client_tokens between 0 and 4294967295),
     unique nulls not distinct (client_app_id, model),
-    check (bucket_tokens is not null or client_tokens is not null)
+    check (user_tokens is not null or client_tokens is not null)
 );

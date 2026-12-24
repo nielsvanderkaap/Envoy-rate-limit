@@ -206,7 +206,7 @@ func (h *Handler) deleteClient(w http.ResponseWriter, r *http.Request) {
 // --- Limits of a client application -------------------------------------------
 
 type limitsRequest struct {
-	BucketTokens *int64 `json:"bucket_tokens"` // per bucket: each user's, and the client application's own
+	UserTokens   *int64 `json:"user_tokens"`   // per user budget bucket: each user's, and the client application's own
 	ClientTokens *int64 `json:"client_tokens"` // all buckets of the client application together
 }
 
@@ -225,14 +225,14 @@ func (h *Handler) listLimits(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) putLimits(w http.ResponseWriter, r *http.Request) {
 	var req limitsRequest
 	if !httpapi.Decode(w, r, &req, true) ||
-		!validAmount(w, "bucket_tokens", req.BucketTokens) || !validAmount(w, "client_tokens", req.ClientTokens) {
+		!validAmount(w, "user_tokens", req.UserTokens) || !validAmount(w, "client_tokens", req.ClientTokens) {
 		return
 	}
-	if req.BucketTokens == nil && req.ClientTokens == nil {
-		httpapi.WriteError(w, http.StatusBadRequest, "set bucket_tokens, client_tokens or both; DELETE takes the model away")
+	if req.UserTokens == nil && req.ClientTokens == nil {
+		httpapi.WriteError(w, http.StatusBadRequest, "set user_tokens, client_tokens or both; DELETE takes the model away")
 		return
 	}
-	ml := store.ModelLimits{Model: r.PathValue("model"), BucketTokens: req.BucketTokens, ClientTokens: req.ClientTokens}
+	ml := store.ModelLimits{Model: r.PathValue("model"), UserTokens: req.UserTokens, ClientTokens: req.ClientTokens}
 	err := h.Store.PutClientLimits(r.Context(), r.PathValue("client"), ml)
 	switch {
 	case errors.Is(err, store.ErrUnknownClient):

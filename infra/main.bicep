@@ -365,7 +365,7 @@ var seedClients = !deployTestClients
         name: 'Agentic development (test)'
         self_service_group: entraTestClients!.outputs.agenticDevelopersGroupId
         models: filter(testClientModels.agentic, m => contains(gatewayModelIds, m))
-        bucket_tokens: 2000000 // each developer
+        user_tokens: 2000000 // each developer
         client_tokens: 20000000 // all of them together
       }
       {
@@ -373,7 +373,7 @@ var seedClients = !deployTestClients
         name: 'Open WebUI (test)'
         self_service_group: null
         models: filter(testClientModels.openWebUi, m => contains(gatewayModelIds, m))
-        bucket_tokens: 200000
+        user_tokens: 200000
         client_tokens: 5000000
       }
     ]

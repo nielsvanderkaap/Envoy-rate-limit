@@ -277,7 +277,7 @@ func (s *Server) denied(err error) *authv3.CheckResponse {
 // rateLimitMetadata turns the token budgets into what Envoy's rate limit rules read,
 // one slot per budget:
 //
-//	tokens_month          per bucket          (descriptor: bucket, model)
+//	user_tokens_month     per bucket          (descriptor: bucket, model)
 //	client_tokens_month   per client app      (descriptor: client_app, client_model)
 //	global_tokens_month   per model, globally (descriptor: requested_model)
 //
@@ -296,7 +296,7 @@ func rateLimitMetadata(ma store.ModelAccess) (slots, overrides map[string]any) {
 		}
 	}
 	if ma.Bucket != nil {
-		add("tokens_month", ma.Bucket.Tokens)
+		add("user_tokens_month", ma.Bucket.Tokens)
 	}
 	if ma.Client != nil {
 		add("client_tokens_month", ma.Client.Tokens)

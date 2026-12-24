@@ -165,8 +165,8 @@ for m in primary/gpt-5.4 primary/gpt-5.4-mini primary/gpt-5.4-nano secondary/gpt
   admin PUT "models/$m" '{"monthly_token_limit": 50000000}'      # global limit, optional
 done
 admin PUT 'clients/<client app id>' '{"name": "Chat application", "self_service_group": "<Entra group object ID>"}'
-admin PUT 'clients/<client app id>/limits/primary/gpt-5.4' '{"bucket_tokens": 2000000, "client_tokens": 20000000}'
-admin PUT 'clients/<client app id>/limits/*' '{"bucket_tokens": 5000000}'
+admin PUT 'clients/<client app id>/limits/primary/gpt-5.4' '{"user_tokens": 2000000, "client_tokens": 20000000}'
+admin PUT 'clients/<client app id>/limits/*' '{"user_tokens": 5000000}'
 ```
 
 Or with SQL:
@@ -175,7 +175,7 @@ Or with SQL:
 insert into models (id) values
   ('primary/gpt-5.4'), ('primary/gpt-5.4-mini'), ('primary/gpt-5.4-nano'), ('secondary/gpt-5.4-mini');
 insert into client_applications (id, name, self_service_group) values ('<client app id>', 'Chat application', '<Entra group object ID>');
-insert into model_limits (client_app_id, model, bucket_tokens, client_tokens) values
+insert into model_limits (client_app_id, model, user_tokens, client_tokens) values
   ('<client app id>', 'primary/gpt-5.4',        2000000, 20000000),
   ('<client app id>', 'primary/gpt-5.4-mini',   5000000, null),
   ('<client app id>', 'secondary/gpt-5.4-mini', 5000000, null);

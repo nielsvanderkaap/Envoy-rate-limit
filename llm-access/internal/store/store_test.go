@@ -9,8 +9,8 @@ import (
 func TestPickBudgets(t *testing.T) {
 	n := func(v int64) *int64 { return &v }
 	rows := []ModelLimits{
-		{Model: "gpt-4o", BucketTokens: n(1000)},
-		{Model: "*", BucketTokens: n(99), ClientTokens: n(5000)},
+		{Model: "gpt-4o", UserTokens: n(1000)},
+		{Model: "*", UserTokens: n(99), ClientTokens: n(5000)},
 	}
 
 	// Each kind comes from the model's own row, or else from '*'.

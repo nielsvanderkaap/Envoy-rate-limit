@@ -224,39 +224,39 @@ req GET /v1/admin/models/prov/model-a "$ADMIN"
 check 404 "$CODE" "it is gone"
 
 echo "== Admin API: client limits"
-req PUT /v1/admin/clients/chat-app/limits/gpt-client "$ADMIN" '{"bucket_tokens":100000,"client_tokens":500}'
+req PUT /v1/admin/clients/chat-app/limits/gpt-client "$ADMIN" '{"user_tokens":100000,"client_tokens":500}'
 check 200 "$CODE" "chat-app on gpt-client: 500 tokens/month for the whole client"
-req PUT /v1/admin/clients/batch-app/limits/gpt-client "$ADMIN" '{"bucket_tokens":100000}'
+req PUT /v1/admin/clients/batch-app/limits/gpt-client "$ADMIN" '{"user_tokens":100000}'
 check 200 "$CODE" "batch-app on gpt-client"
-req PUT /v1/admin/clients/batch-app/limits/gpt-global "$ADMIN" '{"bucket_tokens":100000}'
+req PUT /v1/admin/clients/batch-app/limits/gpt-global "$ADMIN" '{"user_tokens":100000}'
 check 200 "$CODE" "batch-app on gpt-global"
-req PUT /v1/admin/clients/batch-app/limits/gpt-nope "$ADMIN" '{"bucket_tokens":1}'
+req PUT /v1/admin/clients/batch-app/limits/gpt-nope "$ADMIN" '{"user_tokens":1}'
 check 400 "$CODE" "limits for an unregistered model"
-req PUT /v1/admin/clients/batch-app/limits/gpt-client "$ADMIN" '{"bucket_tokens":1,"other":1}'
+req PUT /v1/admin/clients/batch-app/limits/gpt-client "$ADMIN" '{"user_tokens":1,"other":1}'
 check 400 "$CODE" "an unknown field is refused"
 req PUT /v1/admin/clients/batch-app/limits/gpt-client "$ADMIN" '{"client_tokens":4294967296}'
 check 400 "$CODE" "budget over uint32"
 req PUT /v1/admin/clients/batch-app/limits/gpt-client "$ADMIN" '{}'
 check 400 "$CODE" "no limits at all"
-req PUT /v1/admin/clients/nope/limits/gpt-client "$ADMIN" '{"bucket_tokens":1}'
+req PUT /v1/admin/clients/nope/limits/gpt-client "$ADMIN" '{"user_tokens":1}'
 check 404 "$CODE" "unknown client"
 req GET /v1/admin/clients/chat-app "$ADMIN"
 check 200 "$CODE" "get chat-app"
-has yes '{"model":"gpt-client","bucket_tokens":100000,"client_tokens":500}' "chat-app shows its gpt-client limits"
-has yes '{"model":"*","bucket_tokens":1000000}' "chat-app shows its '*' limits (a null model)"
-req PUT '/v1/admin/clients/batch-app/limits/*' "$ADMIN" '{"bucket_tokens":7}'
+has yes '{"model":"gpt-client","user_tokens":100000,"client_tokens":500}' "chat-app shows its gpt-client limits"
+has yes '{"model":"*","user_tokens":1000000}' "chat-app shows its '*' limits (a null model)"
+req PUT '/v1/admin/clients/batch-app/limits/*' "$ADMIN" '{"user_tokens":7}'
 check 200 "$CODE" "batch-app gets '*' limits"
-req PUT '/v1/admin/clients/batch-app/limits/*' "$ADMIN" '{"bucket_tokens":8,"client_tokens":9}'
+req PUT '/v1/admin/clients/batch-app/limits/*' "$ADMIN" '{"user_tokens":8,"client_tokens":9}'
 check 200 "$CODE" "...replaced"
 req GET /v1/admin/clients/batch-app "$ADMIN"
-has yes '{"model":"*","bucket_tokens":8,"client_tokens":9}' "batch-app shows the replaced '*' limits once"
-has no '"bucket_tokens":7' "...not the old ones"
+has yes '{"model":"*","user_tokens":8,"client_tokens":9}' "batch-app shows the replaced '*' limits once"
+has no '"user_tokens":7' "...not the old ones"
 req DELETE '/v1/admin/clients/batch-app/limits/*' "$ADMIN"
 check 204 "$CODE" "take the '*' limits away from batch-app"
 req DELETE '/v1/admin/clients/batch-app/limits/*' "$ADMIN"
 check 404 "$CODE" "...only once"
 req PUT /v1/admin/models/gpt-tmp "$ADMIN" '{}'
-req PUT /v1/admin/clients/batch-app/limits/gpt-tmp "$ADMIN" '{"bucket_tokens":1}'
+req PUT /v1/admin/clients/batch-app/limits/gpt-tmp "$ADMIN" '{"user_tokens":1}'
 check 200 "$CODE" "batch-app on gpt-tmp"
 req DELETE /v1/admin/models/gpt-tmp "$ADMIN"
 check 204 "$CODE" "delete model gpt-tmp"

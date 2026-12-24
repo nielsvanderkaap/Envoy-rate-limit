@@ -16,7 +16,7 @@ auth:bearer {
 
 body:json {
   {
-    "bucket_tokens": 100000,
+    "user_tokens": 100000,
     "client_tokens": 1000000
   }
 }
@@ -30,6 +30,6 @@ tests {
 
 docs {
   Replaces chat-app's token budgets for `bruno-model`: 100,000 tokens a month per
-  bucket (each user's, and chat-app's own), and 1,000,000 tokens a month for all of
+  user bucket (each user's, and chat-app's own), and 1,000,000 tokens a month for all of
   chat-app's buckets together.
 }

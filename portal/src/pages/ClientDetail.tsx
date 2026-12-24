@@ -134,7 +134,7 @@ function Limits({ clientId, limits, reload }: { clientId: string; limits: ModelL
                     <code>{l.model}</code>
                     {l.model === '*' && <span className="muted small"> every other model</span>}
                   </td>
-                  <td className="num">{fmtNumber(l.bucket_tokens)}</td>
+                  <td className="num">{fmtNumber(l.user_tokens)}</td>
                   <td className="num">{fmtNumber(l.client_tokens)}</td>
                   <td className="row-actions">
                     <button className="small" onClick={() => setEditing(l)}>
@@ -201,7 +201,7 @@ function LimitsDialog({
   const str = (n: number | undefined) => (n === undefined ? '' : String(n))
   const models = useLoad(() => (isNew ? api.models() : Promise.resolve([])), [api, isNew])
   const [model, setModel] = useState(l?.model ?? '')
-  const [bucketTokens, setBucketTokens] = useState(str(l?.bucket_tokens))
+  const [userTokens, setUserTokens] = useState(str(l?.user_tokens))
   const [clientTokens, setClientTokens] = useState(str(l?.client_tokens))
 
   const choices = ['*', ...(models.data ?? []).map((m) => m.id)].filter((m) => !taken.includes(m))
@@ -214,10 +214,10 @@ function LimitsDialog({
       onSubmit={async () => {
         if (model === '') throw new Error('Choose a model.')
         const budgets = {
-          bucket_tokens: parseAmount('Tokens per bucket', bucketTokens),
+          user_tokens: parseAmount('Tokens per user bucket', userTokens),
           client_tokens: parseAmount('Tokens for the whole application', clientTokens),
         }
-        if (budgets.bucket_tokens === undefined && budgets.client_tokens === undefined) {
+        if (budgets.user_tokens === undefined && budgets.client_tokens === undefined) {
           throw new Error('Set at least one budget. To take the model away, remove its limits instead.')
         }
         await api.putLimits(clientId, model, budgets)
@@ -240,8 +240,8 @@ function LimitsDialog({
       <ErrorBox error={models.error} />
       <p className="muted small">Tokens per calendar month. Leave a field empty for no budget of that kind.</p>
       <label>
-        Tokens per bucket
-        <input value={bucketTokens} onChange={(e) => setBucketTokens(e.target.value)} inputMode="numeric" autoComplete="off" />
+        Tokens per user bucket
+        <input value={userTokens} onChange={(e) => setUserTokens(e.target.value)} inputMode="numeric" autoComplete="off" />
       </label>
       <label>
         Tokens for all buckets of this client application together

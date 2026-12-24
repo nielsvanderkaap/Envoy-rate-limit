@@ -42,8 +42,8 @@ export interface ClientApp {
 /** Monthly token budgets of a client application for one model, or for "*". */
 export interface ModelLimits {
   model: string
-  /** Per bucket: each user's, and the application's own keys. */
-  bucket_tokens?: number
+  /** Per user budget bucket: each user's, and the application's own keys. */
+  user_tokens?: number
   /** All buckets of the application together. */
   client_tokens?: number
 }
