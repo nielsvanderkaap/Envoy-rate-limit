@@ -16,15 +16,14 @@ param displayName string
 param appRoleAssignmentRequired bool
 
 // Scope and app role values must differ: Entra refuses duplicates (DuplicateValue).
-// Both need an administrator's consent for each client: users can't consent to
-// the scope themselves, and no client is pre-authorized.
+// The scope needs an administrator's consent for each client: users can't consent
+// to it themselves, and no client is pre-authorized.
 var scopeValue = 'Gateway.Access' // delegated: users
-var roleValue = 'Gateway.Access.All' // application: client credentials
-// The role llm-access reads from the roles claim (ACCESS_AUTH_ADMIN_ROLE).
+// The only app role: the one llm-access reads from the roles claim
+// (ACCESS_AUTH_ADMIN_ROLE). Entra deletes only disabled app roles: an app
+// registration that still has Gateway.Access.All or Gateway.User enabled needs them
+// disabled before this deploys (infra/README.md, Identity).
 var adminRoleValue = 'Gateway.Admin'
-// Replaced by self-service groups: disabled, as Entra deletes only disabled app
-// roles. Remove it from appRoles once this is deployed everywhere.
-var userRoleValue = 'Gateway.User'
 
 resource app 'Microsoft.Graph/applications@v1.0' = {
   uniqueName: uniqueName
@@ -58,28 +57,12 @@ resource app 'Microsoft.Graph/applications@v1.0' = {
   }
   appRoles: [
     {
-      id: guid(uniqueName, 'role', roleValue)
-      value: roleValue
-      allowedMemberTypes: ['Application']
-      isEnabled: true
-      displayName: 'Use the LLM gateway'
-      description: 'Call LLMs through the gateway as an application (client credentials).'
-    }
-    {
       id: guid(uniqueName, 'role', adminRoleValue)
       value: adminRoleValue
       allowedMemberTypes: ['User', 'Application']
       isEnabled: true
       displayName: 'LLM gateway administrator'
       description: 'Manage models, client applications, their limits and everyone\'s API keys (admin API).'
-    }
-    {
-      id: guid(uniqueName, 'role', userRoleValue)
-      value: userRoleValue
-      allowedMemberTypes: ['User', 'Application']
-      isEnabled: false
-      displayName: 'LLM gateway API key user (no longer used)'
-      description: 'No longer used: members of a client application\'s self-service group manage their own API keys.'
     }
   ]
 }

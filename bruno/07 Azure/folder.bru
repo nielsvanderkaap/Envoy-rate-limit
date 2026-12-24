@@ -37,10 +37,11 @@ docs {
   }
   ```
 
-  The client is an app registration with a client secret and the gateway's
-  `Gateway.Access.All` application permission (admin consent granted). Its token has
-  the client in `azp`; llm-access needs `{{provider}}/{{model}}` to be registered and
-  that client to be allowed it (or `'*'`), otherwise the chat calls get 403. To create
+  The client is an app registration with a client secret; the gateway has no
+  application permission, so the client credentials token has no roles (see
+  infra/README.md, Identity). Its token has the client in `azp`; llm-access needs
+  `{{provider}}/{{model}}` to be registered and that client to be allowed it (or
+  `'*'`), otherwise the chat calls get 403. To create
   API keys, the token needs the client application's self-service group in its
   `groups` claim, or the `Gateway.Admin` application permission, otherwise "Create
   API key" gets 403.
