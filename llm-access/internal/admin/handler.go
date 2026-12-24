@@ -2,9 +2,11 @@
 // limits, client applications with their limits, and API keys. Administrators may
 // use all of it. Users with the user role may manage their own API keys, and only
 // those, in any client application that allows self-service
-// (/v1/admin/clients/{client}/api-keys). It runs behind Envoy: ext_authz has
-// already checked the caller and set the x-gw-* headers, so the service must only
-// be reachable through Envoy. Changes reach ext_authz within ACCESS_CACHE_TTL.
+// (/v1/admin/clients/{client}/api-keys). This package does all of that
+// authorization itself (authorized); ext_authz doesn't run here. It runs behind
+// Envoy, whose jwt_authn validates the access token and forwards its payload
+// (identity.HeaderPayload), so the service must only be reachable through Envoy.
+// Changes reach ext_authz within ACCESS_CACHE_TTL.
 package admin
 
 import (
@@ -15,13 +17,14 @@ import (
 	"strings"
 	"unicode"
 
-	"example.com/llm-access/internal/authz"
 	"example.com/llm-access/internal/httpapi"
+	"example.com/llm-access/internal/identity"
 	"example.com/llm-access/internal/store"
 )
 
 type Handler struct {
-	Store *store.Store
+	Store    *store.Store
+	Identity identity.Config
 }
 
 func (h *Handler) Register(mux *http.ServeMux) {
@@ -52,18 +55,18 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	}
 }
 
-// authorized checks the headers ext_authz set (defence in depth: ext_authz already
-// refused everyone else) and logs every change with the caller's sub. Administrators
-// may call everything; with users set, so may users, when the client application
-// in the path allows self-service.
+// authorized authorizes every admin API request and logs every change with the
+// caller's sub. It needs an OAuth2 access token with a sub claim (identity.Require).
+// Administrators may call everything. With users set, so may users with the user
+// role, when the client application in the path allows self-service: read on every
+// request, so switching self-service off takes effect at once. The token's client
+// application doesn't matter, nor whether it is registered: sub identifies the user
+// in every client application.
 func (h *Handler) authorized(next http.HandlerFunc, users bool) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get(authz.HeaderMethod) != authz.MethodOAuth2 || r.Header.Get(authz.HeaderSubject) == "" {
-			httpapi.WriteError(w, http.StatusUnauthorized, "the admin API requires an OAuth2 access token")
-			return
-		}
-		if !authz.HasRole(r.Header, authz.RoleAdmin) {
-			if !users || !authz.HasRole(r.Header, authz.RoleUser) {
+	return h.Identity.Require(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, _ := identity.FromContext(r.Context())
+		if !c.HasRole(identity.RoleAdmin) {
+			if !users || !c.HasRole(identity.RoleUser) {
 				httpapi.WriteError(w, http.StatusForbidden, "the admin API requires the admin role")
 				return
 			}
@@ -83,8 +86,8 @@ func (h *Handler) authorized(next http.HandlerFunc, users bool) http.Handler {
 		}
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next(rec, r)
-		log.Printf("admin: %s %s -> %d by %s", r.Method, r.URL.Path, rec.status, r.Header.Get(authz.HeaderSubject))
-	})
+		log.Printf("admin: %s %s -> %d by %s", r.Method, r.URL.Path, rec.status, c.Subject)
+	}))
 }
 
 type statusRecorder struct {

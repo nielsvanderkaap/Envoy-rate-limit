@@ -2,6 +2,7 @@
 # collector merges with the main one. Tidies Envoy's access log records:
 #   - Envoy writes "-" for a value it doesn't have (no API key on an OAuth2 call, no
 #     identity on a request refused before ext_authz, no tokens on an error): drop it.
+#     The CEL values (user.sub, upstream.url) are "" instead: drop those too.
 #   - Envoy sends every attribute as a string: make the numbers integers.
 #   - Envoy leaves the observed time and three resource attributes empty.
 processors:
@@ -14,7 +15,7 @@ processors:
       - delete_key(resource.attributes, "node_name") where resource.attributes["node_name"] == ""
     - statements:
       - delete_key(log.attributes, "client.app_id") where log.attributes["client.app_id"] == "-"
-      - delete_key(log.attributes, "user.sub") where log.attributes["user.sub"] == "-"
+      - delete_key(log.attributes, "user.sub") where log.attributes["user.sub"] == "-" or log.attributes["user.sub"] == ""
       - delete_key(log.attributes, "auth.method") where log.attributes["auth.method"] == "-"
       - delete_key(log.attributes, "api_key.id") where log.attributes["api_key.id"] == "-"
       - delete_key(log.attributes, "bucket.id") where log.attributes["bucket.id"] == "-"

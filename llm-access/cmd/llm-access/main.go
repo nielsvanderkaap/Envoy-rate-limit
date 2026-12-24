@@ -1,8 +1,9 @@
 // Command llm-access serves, for Envoy:
-//   - gRPC: external authorization (OAuth2 + API keys), which also returns the limits
-//     the Envoy rate limit server enforces
-//   - HTTP: the admin API, with users' own API keys, and /v1/me (reached
-//     only through Envoy)
+//   - gRPC: external authorization of LLM calls (OAuth2 + API keys), which also
+//     returns the limits the Envoy rate limit server enforces
+//   - HTTP: the admin API, with users' own API keys, and /v1/me (reached only
+//     through Envoy). They authorize the caller themselves, from the access token
+//     payload that Envoy's jwt_authn validated and forwards.
 //
 // Settings come from ACCESS_* environment variables (e.g. ACCESS_DATABASE_URL,
 // ACCESS_CACHE_TTL=10s); see .env.example.
@@ -28,6 +29,7 @@ import (
 	"example.com/llm-access/internal/cache"
 	"example.com/llm-access/internal/config"
 	"example.com/llm-access/internal/entra"
+	"example.com/llm-access/internal/identity"
 	"example.com/llm-access/internal/me"
 	"example.com/llm-access/internal/store"
 )
@@ -61,13 +63,15 @@ func main() {
 	principals := cache.New[string, store.Principal](cfg.Cache.TTL, cfg.Cache.MaxPrincipals)
 	models := cache.New[authz.ModelKey, store.ModelAccess](cfg.Cache.TTL, cfg.Cache.MaxModelLimits)
 
-	gs := grpc.NewServer()
-	authv3.RegisterAuthorizationServer(gs, authz.New(authz.Config{
+	id := identity.Config{
 		ClientIDClaims: cfg.Auth.ClientIDClaims,
 		RolesClaim:     cfg.Auth.RolesClaim,
 		AdminRole:      cfg.Auth.AdminRole,
 		UserRole:       cfg.Auth.UserRole,
-	}, st, principals, models))
+	}
+
+	gs := grpc.NewServer()
+	authv3.RegisterAuthorizationServer(gs, authz.New(id, st, principals, models))
 
 	lis, err := net.Listen("tcp", cfg.Listen.GRPC)
 	if err != nil {
@@ -76,8 +80,8 @@ func main() {
 	go func() { log.Fatal(gs.Serve(lis)) }()
 
 	mux := http.NewServeMux()
-	(&admin.Handler{Store: st}).Register(mux)
-	(&me.Handler{Store: st}).Register(mux)
+	(&admin.Handler{Store: st, Identity: id}).Register(mux)
+	(&me.Handler{Store: st, Identity: id}).Register(mux)
 	hs := &http.Server{
 		Addr:              cfg.Listen.HTTP,
 		Handler:           mux,

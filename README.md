@@ -9,7 +9,7 @@ client ──► Envoy ───────────────────
             3 ext_authz ────────► llm-access (Go) ───────► PostgreSQL
             │                       identity → bucket, model check,      (configuration)
             │                       bucket, client and global limits
-            │                       as metadata; roles for the admin API
+            │                       as metadata (LLM calls only)
             4 sse_to_metadata   usage.total_tokens from the last SSE event
             5 ratelimit ────────► envoyproxy/ratelimit ──► Redis
                                     limits arrive as limit overrides     (counters)
@@ -18,6 +18,7 @@ client ──► Envoy ───────────────────
 
 **The split:**
 - **llm-access** decides *who* the caller is, *which* bucket they count against, and *what* their limits are.
+- **Authorization:** ext_authz authorizes LLM calls only. The admin API and `/v1/me` go to llm-access's HTTP port without ext_authz: `jwt_authn` validates the access token and forwards its payload in `x-jwt-payload`, and llm-access checks the roles there itself (see [Roles](#roles)).
 - **envoyproxy/ratelimit** only counts and compares. Its config declares the domain and no descriptors. It runs in the Envoy container (see [Envoy container](#envoy-container)).
 
 ## Concepts
@@ -42,7 +43,7 @@ A request must pass every budget that applies: the bucket's, the client applicat
 | `x-api-key: GW_…` | No token, so it's allowed through (`allow_missing`). | 401: API keys are only accepted in the Authorization header. |
 | nothing | Allowed through. | 401. |
 
-After authorization, Envoy removes `authorization` and `x-api-key` and sets `x-gw-bucket`, `x-gw-client-app`, `x-gw-subject`, `x-gw-auth-method` and, on the admin API and `/v1/me`, `x-gw-roles`, overwriting anything the client sent; one without a value is removed. Add the backend's own credentials on the route (see the comment in `envoy.yaml`). The Azure deployment adds a separate API key on each model's route.
+After authorizing an LLM call, Envoy removes `authorization`, `x-api-key` and `x-jwt-payload` and sets `x-gw-bucket`, `x-gw-client-app`, `x-gw-subject` and `x-gw-auth-method`, overwriting anything the client sent; one without a value is removed. Add the backend's own credentials on the route (see the comment in `envoy.yaml`). The Azure deployment adds a separate API key on each model's route.
 
 ## Roles
 
@@ -53,7 +54,7 @@ llm-access reads roles from the access token's `roles` claim (a list, or a space
 | `Gateway.Admin` | `ACCESS_AUTH_ADMIN_ROLE` | All of the [admin API](#admin-api): models, client applications, their limits, and the API keys of every user and client application. The token's client application doesn't have to be registered, so an admin tool needs no limits. |
 | `Gateway.User` | `ACCESS_AUTH_USER_ROLE` | Their own API keys in the admin API (`/v1/admin/clients/{client}/api-keys`, see *API keys* there): in any client application with `self_service = true`, whatever the token's client application, and only their own keys. |
 
-Neither role is needed to call models. The admin API and `GET /v1/me` need an OAuth2 token: an API key can't manage API keys or use the admin API. ext_authz checks the role and passes it to llm-access's HTTP endpoints in `x-gw-roles` (`admin`, `user`), which they check again.
+Neither role is needed to call models. The admin API and `GET /v1/me` need an OAuth2 token: an API key can't manage API keys or use the admin API. Envoy's `jwt_authn` rejects requests to them without a valid access token, and forwards the validated token's payload to llm-access in `x-jwt-payload` (base64url JSON; Envoy first removes any client-sent `x-jwt-payload`). ext_authz doesn't run there: llm-access reads `sub`, the client application and the roles from that payload and authorizes the request itself.
 
 ## Admin API
 
@@ -229,7 +230,7 @@ Envoy writes one OTLP log record per request, including requests that are refuse
 | `request.duration_ms` | int | Envoy |
 | `client.app_id` | OAuth2 client application | ext_authz `client_app` |
 | `client.address` | caller's IP address | Envoy |
-| `user.sub` | `sub` claim; for an API key, the `sub` of the user who created it | ext_authz `subject` |
+| `user.sub` | `sub` claim; for an API key, the `sub` of the user who created it | ext_authz `subject`; on the admin API and `/v1/me` (no ext_authz), or when ext_authz refused an OAuth2 call, the validated token's `sub` (`jwt_authn`) |
 | `auth.method` | `oauth2` or `api_key` | ext_authz |
 | `api_key.id` | `api_keys.id` of the key used. The key itself is never logged. | ext_authz `api_key_id` |
 | `bucket.id` | bucket the request counts against | ext_authz |
@@ -295,7 +296,7 @@ bash llm-access/testing/e2e.sh
 docker compose -p llmgw down -v
 ```
 
-`e2e.sh` runs 171 checks: authentication failures, model access, OAuth2 and API key calls, the `GW_` prefix, API keys refused outside the Authorization header, credential stripping, a monthly token budget shared by a user's OAuth2 calls and API key, separate budgets per user, the reset at the start of next month, the `'*'` fallback, forged `x-gw-*` headers, key list/revoke, the user role and the self-service switch, a user's key for another client application created with the portal's token, the admin API (access, models, clients, limits, user and client keys), a global token limit shared by two client applications, a client-level token limit shared by three users, unregistered and disabled models, `/v1/me`, the portal container (security headers, `/config.json`, the API proxy and the paths it refuses), the fake IdP's authorization code flow with PKCE and refresh token rotation, and one OTLP log record per request with none dropped. All passed on 2026-12-22 (before the cross-application keys) with `envoyproxy/envoy:dev` (1.41.0-dev), `envoyproxy/ratelimit:master` and `otel/opentelemetry-collector-contrib:0.167.0`. Run it on a fresh stack (`down -v`): the counters last the whole month.
+`e2e.sh` runs 180 checks: authentication failures, model access, OAuth2 and API key calls, the `GW_` prefix, API keys refused outside the Authorization header, credential stripping (also of the forwarded token payload), a monthly token budget shared by a user's OAuth2 calls and API key, separate budgets per user, the reset at the start of next month, the `'*'` fallback, forged `x-gw-*` and `x-jwt-payload` headers, key list/revoke, the user role and the self-service switch, a user's key for another client application created with the portal's token, the admin API (access, models, clients, limits, user and client keys), a global token limit shared by two client applications, a client-level token limit shared by three users, unregistered and disabled models, `/v1/me`, the portal container (security headers, `/config.json`, the API proxy and the paths it refuses), the fake IdP's authorization code flow with PKCE and refresh token rotation, the caller's `sub` in the access log (stdout and OTLP) for the admin API and `/v1/me`, and one OTLP log record per request with none dropped. The access log checks read `docker compose logs`. All passed on 2026-12-22 (before the cross-application keys) with `envoyproxy/envoy:dev` (1.41.0-dev), `envoyproxy/ratelimit:master` and `otel/opentelemetry-collector-contrib:0.167.0`. Run it on a fresh stack (`down -v`): the counters last the whole month.
 
 ### Bruno collection
 
@@ -315,7 +316,7 @@ It can be run repeatedly on the same stack: chat calls use gpt-4.1 (chat-app's l
 - **A client that disconnects mid-stream is not charged tokens.**
 - **Only `text/event-stream` responses are charged tokens.** Non-streaming responses are not.
 - **The rate limit server needs a recent build.** Per-descriptor `hits_addend` (which the check and the charge rely on) was added in December 2024. Pin a commit tag of `envoyproxy/ratelimit` instead of `master` (build argument `RATELIMIT_IMAGE` in `envoy/Dockerfile`).
-- **llm-access's HTTP port must only be reachable from Envoy.** The API key endpoints, the admin API and `/v1/me` trust the `x-gw-*` headers that ext_authz sets, including the roles.
+- **llm-access's HTTP port must only be reachable from Envoy.** The admin API (with the API key endpoints) and `/v1/me` trust the token payload in `x-jwt-payload` that Envoy's `jwt_authn` validated, including the roles; they don't check the token's signature themselves.
 - **Client-level and global limits overshoot more.** They are checked and charged like a bucket's token budget, but many buckets (or client applications) stream at the same time, so more requests can pass the check before the counter is charged.
 - **Limits are uint32:** at most 4294967295 tokens a month, also for a global limit.
 - **Admin changes take up to `ACCESS_CACHE_TTL` to reach ext_authz**, except the self-service switch, which is read on every API key request.

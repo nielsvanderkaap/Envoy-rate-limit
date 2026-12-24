@@ -1,28 +1,29 @@
 // Package me is GET /v1/me: who the caller is to the gateway, for a portal that
-// shows each user what they may manage. It runs behind Envoy: ext_authz has already
-// validated the access token and set the x-gw-* headers, so the service must only be
-// reachable through Envoy. The portal only uses the answer to choose what to show;
-// the API key endpoints and the admin API check the roles themselves.
+// shows each user what they may manage. Any OAuth2 access token with a sub claim:
+// no role needed, and the client application needn't be registered. It authorizes
+// the caller itself (identity.Require); ext_authz doesn't run here. It runs behind
+// Envoy, whose jwt_authn validates the access token and forwards its payload, so
+// the service must only be reachable through Envoy. The portal only uses the answer
+// to choose what to show; the admin API checks the roles itself.
 package me
 
 import (
 	"errors"
 	"log"
 	"net/http"
-	"slices"
-	"strings"
 
-	"example.com/llm-access/internal/authz"
 	"example.com/llm-access/internal/httpapi"
+	"example.com/llm-access/internal/identity"
 	"example.com/llm-access/internal/store"
 )
 
 type Handler struct {
-	Store *store.Store
+	Store    *store.Store
+	Identity identity.Config
 }
 
 func (h *Handler) Register(mux *http.ServeMux) {
-	mux.HandleFunc("GET /v1/me", h.get)
+	mux.Handle("GET /v1/me", h.Identity.Require(http.HandlerFunc(h.get)))
 }
 
 // Response is the caller as the gateway sees them.
@@ -46,20 +47,12 @@ type ClientRef struct {
 }
 
 func (h *Handler) get(w http.ResponseWriter, r *http.Request) {
+	c, _ := identity.FromContext(r.Context())
 	res := Response{
-		Subject:            r.Header.Get(authz.HeaderSubject),
-		ClientApp:          r.Header.Get(authz.HeaderClientApp),
-		Roles:              []string{},
+		Subject:            c.Subject,
+		ClientApp:          c.ClientApp,
+		Roles:              append([]string{}, c.Roles...),
 		SelfServiceClients: []ClientRef{},
-	}
-	if r.Header.Get(authz.HeaderMethod) != authz.MethodOAuth2 || res.Subject == "" {
-		httpapi.WriteError(w, http.StatusUnauthorized, "/v1/me requires an OAuth2 access token")
-		return
-	}
-	for _, role := range strings.Split(r.Header.Get(authz.HeaderRoles), ",") {
-		if role == authz.RoleAdmin || role == authz.RoleUser {
-			res.Roles = append(res.Roles, role)
-		}
 	}
 	if res.ClientApp != "" {
 		app, err := h.Store.ClientApp(r.Context(), res.ClientApp)
@@ -73,7 +66,7 @@ func (h *Handler) get(w http.ResponseWriter, r *http.Request) {
 			res.SelfService = app.SelfService
 		}
 	}
-	if slices.Contains(res.Roles, authz.RoleUser) {
+	if c.HasRole(identity.RoleUser) {
 		apps, err := h.Store.SelfServiceClientApps(r.Context())
 		if err != nil {
 			log.Printf("me: %v", err)

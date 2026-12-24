@@ -73,6 +73,7 @@ check 400 "$code" "request without a model"
 echo "== OAuth2 call; credentials stripped before the backend"
 chat 200 "alice via OAuth2, 300 tokens"   gpt-4o 300 -H "authorization: Bearer $ALICE"
 check false "$(hdr x-backend-saw-authorization)" "backend received no Authorization header"
+check false "$(hdr x-backend-saw-jwt-payload)" "backend received no token payload"
 check "$ALICE_BUCKET" "$(hdr x-backend-saw-bucket)" "alice's bucket is derived from (chat-app, alice)"
 
 echo "== API keys (users manage their own in the admin API)"
@@ -86,6 +87,14 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$GW$KEYS" -H "authorizati
 check 401 "$code" "an API key cannot create API keys"
 code=$(curl -s -o /dev/null -w '%{http_code}' "$GW$KEYS" -H "x-gw-subject: alice" -H "x-gw-roles: admin" -H "x-gw-client-app: chat-app" -H "x-gw-bucket: $ALICE_BUCKET" -H "x-gw-auth-method: oauth2")
 check 401 "$code" "forged x-gw-* headers without a token"
+# The admin API and /v1/me trust the token payload jwt_authn forwards in x-jwt-payload.
+FORGED=$(printf '{"sub":"root","client_id":"chat-app","roles":["Gateway.Admin"]}' | base64 | tr -d '\n=' | tr '+/' '-_')
+code=$(curl -s -o /dev/null -w '%{http_code}' "$GW/v1/admin/models" -H "x-jwt-payload: $FORGED")
+check 401 "$code" "forged x-jwt-payload without a token"
+code=$(curl -s -o /dev/null -w '%{http_code}' "$GW/v1/admin/models" -H "authorization: Bearer $BOB" -H "x-jwt-payload: $FORGED")
+check 403 "$code" "forged admin x-jwt-payload with a user's token"
+BODY=$(curl -s "$GW/v1/me" -H "authorization: Bearer $BOB" -H "x-jwt-payload: $FORGED")
+has yes '"subject":"bob"' ".../v1/me sees the token's sub, not the forged one"
 
 echo "== One budget per user: 1000 tokens/month on gpt-4o, for OAuth2 and API keys together"
 chat 200 "API key as Bearer, 300 tokens"  gpt-4o 300 -H "authorization: Bearer $KEY"
@@ -381,8 +390,33 @@ has yes '"access_token"' "the refresh token gives a new access token"
 BODY=$(curl -s -X POST "$IDP/token" -d "grant_type=refresh_token&client_id=gateway-portal&refresh_token=$REFRESH")
 has yes invalid_grant "a refresh token works once (rotation)"
 
-echo "== Access logs (OTLP)"
+echo "== Access logs"
+# The admin API and /v1/me have no ext_authz: the log takes the sub from the token.
+MARK="e2e-$(date +%s)-$RANDOM"
+req GET "/v1/me?mark=$MARK" "$ALICE"
+req GET "/v1/admin/models?mark=$MARK" "$ADMIN"
+req GET "/v1/admin/models?mark=$MARK-denied" "$BOB"
 sleep 1   # the last request's record is written when its stream completes
+logged_sub() { # path: the sub in Envoy's stdout access log line of that request
+  local line i
+  for i in $(seq 30); do   # Envoy flushes the stdout log every 10 seconds
+    line=$(docker compose -p llmgw logs --no-log-prefix envoy 2>/dev/null | grep -F " $1 " | head -1)
+    [ -n "$line" ] && break
+    sleep 1
+  done
+  printf '%s' "$line" | grep -o ' sub=[^ ]*' | cut -d= -f2
+}
+check alice "$(logged_sub "/v1/me?mark=$MARK")" "/v1/me is logged with the caller's sub"
+check root "$(logged_sub "/v1/admin/models?mark=$MARK")" "the admin API is logged with the caller's sub"
+check bob "$(logged_sub "/v1/admin/models?mark=$MARK-denied")" "...also when refused (403)"
+# The same sub in the OTLP record (the collector prints each record with its attributes).
+otlp_sub() { # path
+  docker compose -p llmgw logs --no-log-prefix otel-collector 2>/dev/null |
+    awk -v p="$1" '/LogRecord #/ { if (hit) exit; sub_="" } /user\.sub: Str\(/ { sub_=$0 } index($0, "url.path: Str(" p ")") { hit=1 } END { if (hit) print sub_ }' |
+    sed -E 's/.*user\.sub: Str\(([^)]*)\).*/\1/'
+}
+check alice "$(otlp_sub "/v1/me?mark=$MARK")" "OTLP: /v1/me has user.sub"
+check root "$(otlp_sub "/v1/admin/models?mark=$MARK")" "OTLP: the admin API has user.sub"
 stats=$(curl -s localhost:9901/stats)
 stat() { printf '%s\n' "$stats" | grep "^$1: " | cut -d' ' -f2; }
 check "$(stat http.llm.downstream_rq_completed)" "$(stat access_logs.open_telemetry_access_log.logs_written)" "every request produced an OTLP log record"

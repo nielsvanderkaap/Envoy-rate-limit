@@ -1,10 +1,14 @@
 # Request path:
-#   jwt_authn         validates OAuth2 access tokens (skipped for API keys)
+#   header_mutation   removes a client-sent x-jwt-payload
+#   jwt_authn         validates OAuth2 access tokens (skipped for API keys) and
+#                     forwards the payload in x-jwt-payload
 #   json_to_metadata  reads "model" from the JSON request body
-#   ext_authz         llm-access: JWT claims or API key -> bucket; checks the model;
-#                     returns the limits for (client app, model) and the model's
-#                     global limit as metadata. Also authorizes the API key
-#                     endpoints (user role) and the admin API (admin role).
+#   ext_authz         llm-access, LLM calls only: JWT claims or API key -> bucket;
+#                     checks the model; returns the limits for (client app, model)
+#                     and the model's global limit as metadata. Off on the admin API
+#                     and /v1/me: llm-access authorizes those itself, from
+#                     x-jwt-payload (the admin role, or the user role for their own
+#                     API keys).
 #   sse_to_metadata   reads usage.total_tokens from the last SSE event of the response
 #   ratelimit         stock envoyproxy/ratelimit server: counts per month in Redis, per
 #                     (bucket, model), (client app, model) and model, using the limits
@@ -30,15 +34,16 @@ static_resources:
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
               log_format:
-                # The CEL formatter builds the upstream URL; Envoy only allows string
-                # concatenation in CEL when it is switched on.
+                # The CEL formatter builds the upstream URL and picks the sub (see
+                # user.sub below); Envoy only allows string concatenation in CEL when
+                # it is switched on.
                 formatters: &cel_formatters
                 - name: envoy.formatter.cel
                   typed_config:
                     "@type": type.googleapis.com/envoy.extensions.formatter.cel.v3.Cel
                     cel_config: { enable_string_concat: true }
                 text_format_source:
-                  inline_string: "[%START_TIME%] %REQ(:METHOD)% %REQ(:PATH)% status=%RESPONSE_CODE% flags=%RESPONSE_FLAGS% auth=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:auth_method)% app=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:client_app)% sub=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:subject)% key=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:api_key_id)% bucket=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:bucket)% model=%DYNAMIC_METADATA(llm.request:model)% tokens=%DYNAMIC_METADATA(llm.usage:total_tokens)% upstream=%CEL(upstream.address != '' ? (has(upstream.tls_version) && upstream.tls_version != '' ? 'https://' : 'http://') + request.host + request.path : '')%\n"
+                  inline_string: "[%START_TIME%] %REQ(:METHOD)% %REQ(:PATH)% status=%RESPONSE_CODE% flags=%RESPONSE_FLAGS% auth=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:auth_method)% app=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:client_app)% sub=%CEL('envoy.filters.http.ext_authz' in metadata.filter_metadata && 'subject' in metadata.filter_metadata['envoy.filters.http.ext_authz'] ? metadata.filter_metadata['envoy.filters.http.ext_authz'].subject : 'envoy.filters.http.jwt_authn' in metadata.filter_metadata ? metadata.filter_metadata['envoy.filters.http.jwt_authn'].jwt_payload.sub : '')% key=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:api_key_id)% bucket=%DYNAMIC_METADATA(envoy.filters.http.ext_authz:bucket)% model=%DYNAMIC_METADATA(llm.request:model)% tokens=%DYNAMIC_METADATA(llm.usage:total_tokens)% upstream=%CEL(upstream.address != '' ? (has(upstream.tls_version) && upstream.tls_version != '' ? 'https://' : 'http://') + request.host + request.path : '')%\n"
           # One OTLP log record per request, sent over OTLP/HTTP to the OpenTelemetry
           # Collector (cluster otel_collector). Written when the request completes, so a
           # streamed response's token usage is included. The record's timestamp is
@@ -73,8 +78,10 @@ static_resources:
                 - key: client.address
                   value: { string_value: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%" }
                 # user: the sub claim (for an API key: the sub of the user who created it).
+                # From ext_authz on LLM calls; on the admin API and /v1/me (no ext_authz),
+                # or when ext_authz refused an OAuth2 call, the validated token's sub.
                 - key: user.sub
-                  value: { string_value: "%DYNAMIC_METADATA(envoy.filters.http.ext_authz:subject)%" }
+                  value: { string_value: "%CEL('envoy.filters.http.ext_authz' in metadata.filter_metadata && 'subject' in metadata.filter_metadata['envoy.filters.http.ext_authz'] ? metadata.filter_metadata['envoy.filters.http.ext_authz'].subject : 'envoy.filters.http.jwt_authn' in metadata.filter_metadata ? metadata.filter_metadata['envoy.filters.http.jwt_authn'].jwt_payload.sub : '')%" }
                 - key: auth.method
                   value: { string_value: "%DYNAMIC_METADATA(envoy.filters.http.ext_authz:auth_method)%" }
                 # api-key: the key's ID (api_keys.id), never the key itself.
@@ -110,25 +117,23 @@ static_resources:
               domains: ["*"]
               routes:
               # Admin API: OAuth2 with the admin role; users with the user role may manage
-              # their own API keys of their own client application (checked by ext_authz).
-              # No rate limit.
+              # their own API keys in client applications that allow self-service.
+              # jwt_authn requires a valid access token; llm-access authorizes the rest
+              # from x-jwt-payload, so ext_authz is off. No rate limit.
               - match: { prefix: "/v1/admin/" }
                 route: { cluster: llm_access_http, timeout: 5s }
                 typed_per_filter_config:
-                  envoy.filters.http.ext_authz:
+                  envoy.filters.http.ext_authz: &no_ext_authz
                     "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
-                    check_settings:
-                      context_extensions: { route: admin }
+                    disabled: true
 
               # Who the caller is (subject, client application, roles), for the portal.
-              # Any valid access token. No rate limit.
+              # Any valid access token (jwt_authn); llm-access reads x-jwt-payload.
+              # No ext_authz, no rate limit.
               - match: { path: "/v1/me" }
                 route: { cluster: llm_access_http, timeout: 5s }
                 typed_per_filter_config:
-                  envoy.filters.http.ext_authz:
-                    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
-                    check_settings:
-                      context_extensions: { route: me }
+                  envoy.filters.http.ext_authz: *no_ext_authz
 
               # LLM API.
               - match: { prefix: "/v1/" }
@@ -195,6 +200,15 @@ static_resources:
                       hits_addend: { format: "%DYNAMIC_METADATA(llm.usage:total_tokens)%" }
 
           http_filters:
+          # llm-access trusts x-jwt-payload on the admin API and /v1/me: only jwt_authn
+          # may set it, so a client-sent one is removed first.
+          - name: envoy.filters.http.header_mutation
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
+              mutations:
+                request_mutations:
+                - remove: x-jwt-payload
+
           - name: envoy.filters.http.jwt_authn
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication
@@ -209,7 +223,10 @@ static_resources:
                       timeout: 2s
                     cache_duration: 300s
                     async_fetch: {}
-                  payload_in_metadata: jwt_payload          # read by ext_authz
+                  payload_in_metadata: jwt_payload          # read by ext_authz and the access log
+                  # Read by llm-access on the admin API and /v1/me (base64url JSON).
+                  # ext_authz removes it from LLM calls.
+                  forward_payload_header: x-jwt-payload
               rules:
               # The admin API and /v1/me need a valid access token.
               - match: { prefix: "/v1/admin/" }

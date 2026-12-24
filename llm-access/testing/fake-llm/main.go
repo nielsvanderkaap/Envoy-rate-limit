@@ -28,6 +28,7 @@ func main() {
 		w.Header().Set("x-backend-saw-authorization", strconv.FormatBool(r.Header.Get("authorization") != ""))
 		w.Header().Set("x-backend-saw-api-key", strconv.FormatBool(r.Header.Get("x-api-key") != ""))
 		w.Header().Set("x-backend-saw-bucket", r.Header.Get("x-gw-bucket"))
+		w.Header().Set("x-backend-saw-jwt-payload", strconv.FormatBool(r.Header.Get("x-jwt-payload") != ""))
 		fl := w.(http.Flusher)
 
 		for _, word := range []string{"Hello", " from", " the", " fake", " model"} {
