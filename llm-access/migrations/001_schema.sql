@@ -5,12 +5,14 @@
 
 -- An OAuth2 client application (client_id from the access token).
 create table client_applications (
-    id            text primary key,
-    name          text not null,
-    -- Users with the Gateway.User role may manage their own API keys only for client
-    -- applications that allow it.
-    self_service  boolean not null default false,
-    created_at    timestamptz not null default now()
+    id                  text primary key,
+    name                text not null,
+    -- Members of this group may manage their own API keys in this client
+    -- application: a value of the access token's groups claim (on Entra ID, the
+    -- group's object ID; Entra puts transitive memberships in the claim, so members
+    -- of nested groups count too). null: no self-service.
+    self_service_group  text check (self_service_group <> ''),
+    created_at          timestamptz not null default now()
 );
 
 -- Users aren't stored: a user is (client_id, sub) from the access token, and each

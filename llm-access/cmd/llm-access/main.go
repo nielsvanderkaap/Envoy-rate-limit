@@ -67,7 +67,7 @@ func main() {
 		ClientIDClaims: cfg.Auth.ClientIDClaims,
 		RolesClaim:     cfg.Auth.RolesClaim,
 		AdminRole:      cfg.Auth.AdminRole,
-		UserRole:       cfg.Auth.UserRole,
+		GroupsClaim:    cfg.Auth.GroupsClaim,
 	}
 
 	gs := grpc.NewServer()

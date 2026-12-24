@@ -42,7 +42,7 @@ export default defineConfig({
           res.end(JSON.stringify({
             authority: process.env.PORTAL_OIDC_AUTHORITY ?? 'http://localhost:9000',
             client_id: process.env.PORTAL_OIDC_CLIENT_ID ?? 'gateway-portal',
-            scope: process.env.PORTAL_OIDC_SCOPE ?? 'openid profile offline_access Gateway.Access',
+            scope: process.env.PORTAL_OIDC_SCOPE ?? 'openid profile Gateway.Access',
           }))
         })
       },

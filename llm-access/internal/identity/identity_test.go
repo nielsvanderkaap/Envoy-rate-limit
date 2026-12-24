@@ -12,30 +12,51 @@ var testConfig = Config{
 	ClientIDClaims: []string{"client_id", "azp"},
 	RolesClaim:     "roles",
 	AdminRole:      "Gateway.Admin",
-	UserRole:       "Gateway.User",
+	GroupsClaim:    "groups",
 }
 
 func TestFromClaims(t *testing.T) {
+	admin := []string{RoleAdmin}
 	for name, tc := range map[string]struct {
 		claims map[string]any
 		want   Caller
 	}{
-		"roles list":            {map[string]any{"sub": "u", "client_id": "c", "roles": []any{"Gateway.User", "Gateway.Admin", "Other"}}, Caller{"u", "c", []string{RoleAdmin, RoleUser}}},
-		"roles space-separated": {map[string]any{"sub": "u", "roles": "Gateway.User Other"}, Caller{"u", "", []string{RoleUser}}},
-		"no roles":              {map[string]any{"sub": "u", "client_id": "c"}, Caller{"u", "c", nil}},
-		"unknown role only":     {map[string]any{"sub": "u", "roles": []any{"Gateway.Access.All"}}, Caller{"u", "", nil}},
-		"case matters":          {map[string]any{"sub": "u", "roles": []any{"gateway.admin"}}, Caller{"u", "", nil}},
-		"non-string role":       {map[string]any{"sub": "u", "roles": []any{1.0, "Gateway.Admin"}}, Caller{"u", "", []string{RoleAdmin}}},
-		"azp fallback":          {map[string]any{"sub": "u", "azp": "a"}, Caller{"u", "a", nil}},
-		"client_id first":       {map[string]any{"sub": "u", "client_id": "c", "azp": "a"}, Caller{"u", "c", nil}},
-		"empty client_id":       {map[string]any{"sub": "u", "client_id": "", "azp": "a"}, Caller{"u", "a", nil}},
+		"roles list":            {map[string]any{"sub": "u", "client_id": "c", "roles": []any{"Gateway.User", "Gateway.Admin", "Other"}}, Caller{Subject: "u", ClientApp: "c", Roles: admin}},
+		"roles space-separated": {map[string]any{"sub": "u", "roles": "Other Gateway.Admin"}, Caller{Subject: "u", Roles: admin}},
+		"no roles":              {map[string]any{"sub": "u", "client_id": "c"}, Caller{Subject: "u", ClientApp: "c"}},
+		"old user role ignored": {map[string]any{"sub": "u", "roles": []any{"Gateway.User"}}, Caller{Subject: "u"}},
+		"case matters":          {map[string]any{"sub": "u", "roles": []any{"gateway.admin"}}, Caller{Subject: "u"}},
+		"non-string role":       {map[string]any{"sub": "u", "roles": []any{1.0, "Gateway.Admin"}}, Caller{Subject: "u", Roles: admin}},
+		"azp fallback":          {map[string]any{"sub": "u", "azp": "a"}, Caller{Subject: "u", ClientApp: "a"}},
+		"client_id first":       {map[string]any{"sub": "u", "client_id": "c", "azp": "a"}, Caller{Subject: "u", ClientApp: "c"}},
+		"empty client_id":       {map[string]any{"sub": "u", "client_id": "", "azp": "a"}, Caller{Subject: "u", ClientApp: "a"}},
 		"non-string sub":        {map[string]any{"sub": 42.0}, Caller{}},
+		"groups list": {map[string]any{"sub": "u", "groups": []any{"g1", 7.0, "g2"}},
+			Caller{Subject: "u", Groups: []string{"g1", "g2"}}},
+		"groups space-separated": {map[string]any{"sub": "u", "groups": "g1 g2"}, Caller{Subject: "u", Groups: []string{"g1", "g2"}}},
+		"groups and admin": {map[string]any{"sub": "u", "roles": []any{"Gateway.Admin"}, "groups": []any{"g1"}},
+			Caller{Subject: "u", Roles: admin, Groups: []string{"g1"}}},
+		"overage": {map[string]any{"sub": "u", "_claim_names": map[string]any{"groups": "src1"},
+			"_claim_sources": map[string]any{"src1": map[string]any{"endpoint": "https://graph.microsoft.com/..."}}},
+			Caller{Subject: "u", GroupsOverage: true}},
+		"other claim names": {map[string]any{"sub": "u", "_claim_names": map[string]any{"wids": "src1"}}, Caller{Subject: "u"}},
+		"hasgroups":         {map[string]any{"sub": "u", "hasgroups": true}, Caller{Subject: "u", GroupsOverage: true}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if got := testConfig.FromClaims(tc.claims); !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("got %+v, want %+v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestInGroup(t *testing.T) {
+	c := Caller{Groups: []string{"g1", "g2"}}
+	if !c.InGroup("g2") || c.InGroup("g3") || c.InGroup("") || c.InGroup("G1") {
+		t.Fatal("InGroup")
+	}
+	if (Caller{Groups: []string{""}}).InGroup("") {
+		t.Fatal("an empty group matched")
 	}
 }
 
@@ -46,7 +67,8 @@ func TestRequire(t *testing.T) {
 		want     int
 		caller   Caller
 	}{
-		"valid":         {[]string{b64(`{"sub":"alice","client_id":"portal","roles":["Gateway.User"]}`)}, 200, Caller{"alice", "portal", []string{RoleUser}}},
+		"valid": {[]string{b64(`{"sub":"alice","client_id":"portal","groups":["g1"]}`)}, 200,
+			Caller{Subject: "alice", ClientApp: "portal", Groups: []string{"g1"}}},
 		"padded":        {[]string{base64.URLEncoding.EncodeToString([]byte(`{"sub":"ab"}`))}, 200, Caller{Subject: "ab"}},
 		"no header":     {nil, 401, Caller{}},
 		"two headers":   {[]string{b64(`{"sub":"a"}`), b64(`{"sub":"b"}`)}, 401, Caller{}},

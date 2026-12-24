@@ -1,8 +1,10 @@
 // The portal's app registration in Microsoft Entra ID: a single-page application
 // that signs users in with the authorization code flow and PKCE, as a public client
 // (no secrets or certificates). Its access tokens are for the gateway's API
-// (Gateway.Access); the gateway's app registration pre-authorizes it, so users
-// aren't asked to consent to that scope (modules/entra-app.bicep).
+// (Gateway.Access), a scope only an administrator can consent to: like any other
+// client of the gateway, the portal works once an administrator has granted consent
+// on this app registration (API permissions → Grant admin consent). It declares the
+// scope below, so that grant covers it.
 //
 // Microsoft Graph resources have no Azure Verified Module: this uses the Microsoft
 // Graph Bicep extension (bicepconfig.json).
@@ -16,6 +18,12 @@ param displayName string
 
 @description('The portal\'s base URL, https://<host>, for its redirect URIs.')
 param portalUrl string
+
+@description('The gateway\'s application (client) ID, whose delegated scope the portal requests.')
+param gatewayAppId string
+
+@description('ID of the gateway\'s delegated scope Gateway.Access. Empty: not declared here (an existing gateway app registration); add the API permission by hand.')
+param gatewayScopeId string = ''
 
 // Microsoft Graph and its delegated OpenID Connect permissions, declared so an
 // administrator can grant consent for them on the app registration.
@@ -38,12 +46,22 @@ resource app 'Microsoft.Graph/applications@v1.0' = {
   web: {
     implicitGrantSettings: { enableAccessTokenIssuance: false, enableIdTokenIssuance: false }
   }
-  requiredResourceAccess: [
-    {
-      resourceAppId: graphAppId
-      resourceAccess: map(items(graphScopes), s => { id: s.value, type: 'Scope' })
-    }
-  ]
+  requiredResourceAccess: concat(
+    [
+      {
+        resourceAppId: graphAppId
+        resourceAccess: map(items(graphScopes), s => { id: s.value, type: 'Scope' })
+      }
+    ],
+    empty(gatewayScopeId)
+      ? []
+      : [
+          {
+            resourceAppId: gatewayAppId
+            resourceAccess: [{ id: gatewayScopeId, type: 'Scope' }]
+          }
+        ]
+  )
 }
 
 resource servicePrincipal 'Microsoft.Graph/servicePrincipals@v1.0' = {

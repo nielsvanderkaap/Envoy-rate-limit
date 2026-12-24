@@ -40,7 +40,7 @@ db-init job (manual trigger) ──Entra token──► PostgreSQL: database, ro
 
 ## Identity
 
-**Callers: Microsoft Entra ID.** `main.bicep` creates an app registration for the gateway (or uses yours: `ENTRA_API_APP_ID`) that issues **v2.0** access tokens. It has a delegated scope `Gateway.Access` (users) and an application role `Gateway.Access.All` (client credentials); Entra requires different values. It also has the app roles llm-access checks, for users and applications: `Gateway.Admin` (the admin API) and `Gateway.User` (their own API keys in the admin API). Assign them in the enterprise application (**Users and groups**, or an application permission for apps); Entra puts them in the token's `roles` claim. Envoy's `jwt_authn` checks the following, taking the values from [`envoy/envoy.azure.yaml`](../envoy/envoy.azure.yaml):
+**Callers: Microsoft Entra ID.** `main.bicep` creates an app registration for the gateway (or uses yours: `ENTRA_API_APP_ID`) that issues **v2.0** access tokens. It has a delegated scope `Gateway.Access` (users) and an application role `Gateway.Access.All` (client credentials); Entra requires different values. **Both need an administrator's consent for each client:** users can't consent to `Gateway.Access` themselves (admin-consent only), and no client is pre-authorized, the portal included. An LLM client is an app registration with the API permission `Gateway.Access` (delegated) or `Gateway.Access.All` (application) of the gateway, for which an administrator granted consent (**API permissions → Grant admin consent for <tenant>**); it also needs to be registered in `client_applications`, with limits. It also has the app role llm-access checks, for users and applications: `Gateway.Admin` (the admin API). Assign it in the enterprise application (**Users and groups**, or an application permission for apps); Entra puts it in the token's `roles` claim. Its tokens also carry a `groups` claim (`groupMembershipClaims: SecurityGroup`): the object IDs of the security groups the user is a member of, nested memberships included, for the self-service groups of the client applications (below). Envoy's `jwt_authn` checks the following, taking the values from [`envoy/envoy.azure.yaml`](../envoy/envoy.azure.yaml):
 
 - **Issuer:** `https://login.microsoftonline.com/<tenant>/v2.0`
 - **Audience:** the app's client ID or its application ID URI
@@ -50,11 +50,23 @@ llm-access then works as it does locally:
 
 - **Client application:** the `azp` claim, which is the caller's Entra **application (client) ID** (`ACCESS_AUTH_CLIENT_ID_CLAIMS=azp,appid`). The `id` in `client_applications` is therefore that GUID.
 - **User:** the `sub` claim. For users, Entra makes `sub` unique per user *and* application. For the client credentials flow, it is the calling app's service principal.
-- **API keys:** a user creates their own with an Entra token that has the `Gateway.User` role (in the portal, for example), for any client application with `self_service`. An administrator creates them for any user or client application. For a user, the admin API needs the user's `sub` as the gateway sees it: take it from the access log (`user.sub`), or from **My API keys** in the portal (hover the user's name).
+- **API keys:** a user creates their own (in the portal, for example) for each client application whose self-service group they are in: set a client application's `self_service_group` to the **object ID** of an Entra security group, and its members, also through nested groups, may manage their own keys in it. Users in more than 200 groups get no `groups` claim (Entra's overage claim instead) and so no self-service. An administrator creates them for any user or client application. For a user, the admin API needs the user's `sub` as the gateway sees it: take it from the access log (`user.sub`), or from **My API keys** in the portal (hover the user's name).
 
-With `entraAppRoleAssignmentRequired=true`, Entra only issues tokens to users and apps assigned to the gateway's enterprise application. Without it, any app in the tenant can get a token, and `client_applications` decides who gets through.
+With `entraAppRoleAssignmentRequired=true`, Entra only issues tokens to users and apps assigned to the gateway's enterprise application. Without it, any app in the tenant can get a token, and `client_applications` decides who gets through. Entra's group-based assignment doesn't follow nested groups: with assignment required, members of a nested self-service group can't get a token unless they are assigned some other way.
 
-**The portal** has its own app registration, a single-page application (no secret) with the redirect URIs `https://<portal>/callback` and `https://<portal>/signed-out`. It signs users in with the authorization code flow and PKCE and requests `openid profile offline_access <gateway app ID>/Gateway.Access` (output `entraApiUserScope`; the gateway app has no application ID URI, so scopes use its app ID). The gateway's app registration lists the portal under `preAuthorizedApplications` for `Gateway.Access`, so users aren't asked to consent to that scope. The roles stay on the **gateway's** enterprise application: `Gateway.Admin` and `Gateway.User` assigned there end up in the portal's access token. With an existing gateway app (`ENTRA_API_APP_ID`), Bicep can't change it: pre-authorize the portal's application ID under **Expose an API** yourself, or grant admin consent.
+**An existing gateway app registration** (`ENTRA_API_APP_ID`) needs the groups claim too: **Token configuration → Add groups claim → Security groups**, with **Group ID** for the access token.
+
+**`Gateway.User` is no longer used.** Self-service groups replace it. This version disables the app role (Entra only deletes disabled roles); remove its assignments in the enterprise application, and a later version removes the role. **A database created before self-service groups** has `001_schema.sql` applied already with the old `self_service` column, and db-init doesn't apply a migration twice. Change it once by hand (as an Entra administrator of PostgreSQL, see *After deploying*), then set a group on each client application that allowed self-service:
+
+```sql
+alter table client_applications
+    add column self_service_group text check (self_service_group <> ''),
+    drop column self_service;
+```
+
+**The portal** has its own app registration, a single-page application (no secret) with the redirect URIs `https://<portal>/callback` and `https://<portal>/signed-out`. It signs users in with the authorization code flow and PKCE and requests `openid profile <gateway app ID>/Gateway.Access` (no `offline_access`: it uses no refresh tokens) (output `entraApiUserScope`; the gateway app has no application ID URI, so scopes use its app ID). Like any client, it gets `Gateway.Access` only through an administrator's consent: its app registration declares `Gateway.Access` with `openid` and `profile`, so one **Grant admin consent** on it covers them all (see *After deploying*). Until then, users get Entra's *Need admin approval*. The role stays on the **gateway's** enterprise application: `Gateway.Admin` assigned there, and the groups claim of the gateway's app registration, end up in the portal's access token. With an existing gateway app (`ENTRA_API_APP_ID`), Bicep doesn't know its scope's ID: add `Gateway.Access` under **API permissions** of the portal's app registration yourself before granting consent. That gateway app's scope should be admin-consent only too (**Expose an API → Who can consent: Admins only**), without pre-authorized clients.
+
+**Upgrading** from a version that pre-authorized the portal: the redeploy clears the pre-authorization and makes the scope admin-consent only. Grant admin consent on the portal's app registration right after, or users can't sign in to it. Consent users gave themselves to `Gateway.Access` for other clients stays until an administrator removes it (the client's enterprise application → **Permissions**).
 
 **Workloads: system-assigned managed identities only, no passwords.** A system-assigned identity has the name of its app, and so does its PostgreSQL role.
 
@@ -143,14 +155,14 @@ Run it again for every change: all steps are safe to repeat. The parameters are 
 
 ## After deploying
 
-**1. Register the models and a client application.** The easiest way is the admin API (see the main README, *Admin API*): assign yourself the `Gateway.Admin` role in the gateway's enterprise application, get a token for `<entraApiScope>` from any client you can sign in with (for example `token=$(az account get-access-token --scope <entraApiScope> --query accessToken -o tsv)`, after adding the Azure CLI, `04b07795-8ddb-461a-bbee-02f9e1bf7b46`, as an authorized client application under **Expose an API** of the gateway's app registration), and call `https://<gateway>/v1/admin/...`. The model ids are `<provider>/<model>`, and a client application's `id` is its Entra application (client) ID:
+**1. Register the models and a client application.** The easiest way is the admin API (see the main README, *Admin API*): assign yourself the `Gateway.Admin` role in the gateway's enterprise application, get a token for `<entraApiScope>` from a client an administrator consented to `Gateway.Access` (for example the Azure CLI, `04b07795-8ddb-461a-bbee-02f9e1bf7b46`: consent once with `az ad app permission grant --id 04b07795-8ddb-461a-bbee-02f9e1bf7b46 --api <entraApiAppId> --scope Gateway.Access`, then `token=$(az account get-access-token --scope <entraApiScope> --query accessToken -o tsv)`), and call `https://<gateway>/v1/admin/...`. The model ids are `<provider>/<model>`, and a client application's `id` is its Entra application (client) ID:
 
 ```sh
 admin() { curl -s -X "$1" "https://<gateway>/v1/admin/$2" -H "Authorization: Bearer $token" -H 'content-type: application/json' ${3:+-d "$3"}; }
 for m in primary/gpt-5.4 primary/gpt-5.4-mini primary/gpt-5.4-nano secondary/gpt-5.4-mini; do
   admin PUT "models/$m" '{"monthly_token_limit": 50000000}'      # global limit, optional
 done
-admin PUT 'clients/<client app id>' '{"name": "Chat application", "self_service": true}'
+admin PUT 'clients/<client app id>' '{"name": "Chat application", "self_service_group": "<Entra group object ID>"}'
 admin PUT 'clients/<client app id>/limits/primary/gpt-5.4' '{"bucket_tokens": 2000000, "client_tokens": 20000000}'
 admin PUT 'clients/<client app id>/limits/*' '{"bucket_tokens": 5000000}'
 ```
@@ -160,7 +172,7 @@ Or with SQL:
 ```sql
 insert into models (id) values
   ('primary/gpt-5.4'), ('primary/gpt-5.4-mini'), ('primary/gpt-5.4-nano'), ('secondary/gpt-5.4-mini');
-insert into client_applications (id, name, self_service) values ('<client app id>', 'Chat application', true);
+insert into client_applications (id, name, self_service_group) values ('<client app id>', 'Chat application', '<Entra group object ID>');
 insert into model_limits (client_app_id, model, bucket_tokens, client_tokens) values
   ('<client app id>', 'primary/gpt-5.4',        2000000, 20000000),
   ('<client app id>', 'primary/gpt-5.4-mini',   5000000, null),
@@ -177,7 +189,7 @@ export PGPASSWORD=$(az account get-access-token --resource-type oss-rdbms --quer
 psql "host=<postgresFqdn> dbname=access user=<your UPN or group name> sslmode=require"
 ```
 
-**2. Get a token and call the gateway.** For example, an application with the client credentials flow. `deploy.sh` prints the token endpoint and the scope:
+**2. Get a token and call the gateway.** For example, an application with the client credentials flow: its app registration has the gateway's application permission `Gateway.Access.All`, with admin consent. `deploy.sh` prints the token endpoint and the scope:
 
 ```sh
 token=$(curl -s <entraTokenEndpoint> -d grant_type=client_credentials \
@@ -186,12 +198,12 @@ curl https://<gateway>/v1/primary/gpt-5.4/chat/completions -H "Authorization: Be
   -H 'content-type: application/json' -d '{"model":"gpt-5.4","stream":true,"messages":[...]}'
 ```
 
-For a user, the client app requests the delegated scope `<application ID URI>/Gateway.Access`.
+For a user, the client app requests the delegated scope `<application ID URI>/Gateway.Access` (output `entraApiUserScope`); an administrator must have granted consent for it on the client's app registration, or the user gets *Need admin approval*.
 
 **3. The portal.** `deploy.sh` prints its URL (output `portalUrl`) and its application ID (`entraPortalAppId`). Before it is useful:
-- **Roles:** assign `Gateway.Admin` (administrators) and `Gateway.User` (users who manage their own API keys) to users or groups in the **gateway's** enterprise application, not the portal's. A user without either role sees *No access*.
-- **Limits:** db-init registers the portal's application ID as a client application *Gateway portal* with self-service, but gives it **no limits**. Users pick the client application a key is for, from those with self-service; a key for the portal itself counts against their bucket in the portal's client application, so until it has limits those keys are refused. Turn off its self-service if users should only create keys for other client applications. An administrator sets them in the portal itself (**Client applications → Gateway portal → Limits**) or with the admin API (`clients/<entraPortalAppId>/limits/...`). db-init doesn't change the client application once it exists, so a rename or turning off self-service stays.
-- **Consent:** users consent to `openid`, `profile` and `offline_access` the first time they sign in, unless an administrator grants consent for the tenant (**API permissions → Grant admin consent** on the portal's app registration). Tenants that don't allow user consent need that grant.
+- **Administrators and users:** assign `Gateway.Admin` to administrators (users or groups) in the **gateway's** enterprise application, not the portal's. Users who manage their own API keys need to be in the self-service group of a client application (**Client applications → Edit**). A user with neither sees *Nothing to manage yet*.
+- **Limits:** db-init registers the portal's application ID as a client application *Gateway portal*, without a self-service group and with **no limits**. Users pick the client application a key is for, from those whose self-service group they are in. Give the portal a group and limits only if users should create keys for the portal itself: those keys count against their bucket in the portal's client application. An administrator sets them in the portal itself (**Client applications → Gateway portal**) or with the admin API (`clients/<entraPortalAppId>`). db-init doesn't change the client application once it exists, so a rename or a group stays.
+- **Consent:** an administrator grants consent on the portal's app registration (**API permissions → Grant admin consent for <tenant>**): `Gateway.Access`, `openid` and `profile`. Users can't sign in to the portal before that.
 
 The portal's settings are described in [`portal/README.md`](../portal/README.md).
 

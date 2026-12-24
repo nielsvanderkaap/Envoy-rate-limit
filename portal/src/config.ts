@@ -5,7 +5,7 @@ export interface PortalConfig {
   authority: string
   /** The portal's client ID at the identity provider (a public client: no secret). */
   client_id: string
-  /** Scopes: openid, offline_access (refresh tokens) and the gateway API's scope. */
+  /** Scopes: openid, profile and the gateway API's scope. */
   scope: string
 }
 

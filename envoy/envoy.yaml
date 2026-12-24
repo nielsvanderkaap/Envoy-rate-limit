@@ -7,8 +7,8 @@
 #                     checks the model; returns the limits for (client app, model)
 #                     and the model's global limit as metadata. Off on the admin API
 #                     and /v1/me: llm-access authorizes those itself, from
-#                     x-jwt-payload (the admin role, or the user role for their own
-#                     API keys).
+#                     x-jwt-payload (the admin role, or a self-service group for
+#                     their own API keys).
 #   sse_to_metadata   reads usage.total_tokens from the last SSE event of the response
 #   ratelimit         stock envoyproxy/ratelimit server: counts per month in Redis, per
 #                     (bucket, model), (client app, model) and model, using the limits
@@ -116,8 +116,8 @@ static_resources:
             - name: llm
               domains: ["*"]
               routes:
-              # Admin API: OAuth2 with the admin role; users with the user role may manage
-              # their own API keys in client applications that allow self-service.
+              # Admin API: OAuth2 with the admin role; members of a client application's
+              # self-service group (groups claim) may manage their own API keys in it.
               # jwt_authn requires a valid access token; llm-access authorizes the rest
               # from x-jwt-payload, so ext_authz is off. No rate limit.
               - match: { prefix: "/v1/admin/" }

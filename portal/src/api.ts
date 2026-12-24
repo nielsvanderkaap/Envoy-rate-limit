@@ -7,12 +7,14 @@
 export interface Me {
   subject: string
   client_app: string
-  /** "admin" and/or "user". */
+  /** "admin", or none. */
   roles: string[]
-  /** The portal's client application lets its users manage their own API keys. */
+  /** The caller may manage their own API keys in the portal's client application. */
   self_service: boolean
-  /** With the user role: the client applications in which they may manage their own API keys. */
+  /** The client applications in which the caller may manage their own API keys: those whose self-service group they are in. */
   self_service_clients: ClientRef[]
+  /** The access token has too many groups to list them (over 200), so no self-service group counts. */
+  groups_overage: boolean
 }
 
 export interface ClientRef {
@@ -32,7 +34,8 @@ export interface Model {
 export interface ClientApp {
   id: string
   name: string
-  self_service: boolean
+  /** Members of this group (an Entra group object ID) may manage their own API keys; null: no self-service. */
+  self_service_group: string | null
   created_at: string
 }
 
@@ -116,7 +119,7 @@ export function createApi(token: TokenSource) {
   return {
     me: () => request<Me>('GET', '/v1/me'),
 
-    // The caller's own keys in a client application that allows self-service (one of
+    // The caller's own keys in a client application whose self-service group they are in (one of
     // me.self_service_clients). A user may only use these; the subject also keeps an
     // administrator to their own keys.
     myKeys: (me: Me, client: string) => list<APIKey>(`${keysPath(client)}?subject=${encodeURIComponent(me.subject)}`),
@@ -132,7 +135,7 @@ export function createApi(token: TokenSource) {
     // Admin: client applications and their limits.
     clients: () => list<ClientApp>('/v1/admin/clients'),
     client: (id: string) => request<ClientApp & { limits: ModelLimits[] }>('GET', `/v1/admin/clients/${seg(id)}`),
-    putClient: (id: string, c: { name: string; self_service: boolean }) =>
+    putClient: (id: string, c: { name: string; self_service_group: string | null }) =>
       request<ClientApp>('PUT', `/v1/admin/clients/${seg(id)}`, c),
     deleteClient: (id: string) => request<void>('DELETE', `/v1/admin/clients/${seg(id)}`),
     putLimits: (client: string, model: string, l: Omit<ModelLimits, 'model'>) =>

@@ -78,7 +78,7 @@ services:
     environment:
       PORTAL_OIDC_AUTHORITY: http://localhost:9000           # as the browser reaches it
       PORTAL_OIDC_CLIENT_ID: gateway-portal
-      PORTAL_OIDC_SCOPE: openid profile offline_access Gateway.Access
+      PORTAL_OIDC_SCOPE: openid profile Gateway.Access
       PORTAL_API_UPSTREAM: http://envoy:10000
     ports: ["3000:8080"]
     read_only: true                    # writable: only the rendered config and nginx's temp files

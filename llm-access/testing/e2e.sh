@@ -49,8 +49,10 @@ bucket_id() { # client [subject]
 ALICE_BUCKET=$(bucket_id chat-app alice)
 field() { printf '%s' "$BODY" | sed -E "s/.*\"$1\":\"([^\"]+)\".*/\1/"; }
 
-ALICE=$(token chat-app alice '&roles=Gateway.User')   # the user role: self-service API keys
-BOB=$(token chat-app bob '&roles=Gateway.User')
+# Self-service API keys go by group (seed.sql): chat-app-key-users for chat-app,
+# portal-key-users for gateway-portal. alice is in both, bob only in chat-app's.
+ALICE=$(token chat-app alice '&groups=chat-app-key-users,portal-key-users')
+BOB=$(token chat-app bob '&groups=chat-app-key-users')
 CAROL=$(token chat-app carol)
 BATCH=$(token batch-app svc-1)
 # The admin's token is for an unregistered client (an admin tool): that's allowed.
@@ -132,13 +134,22 @@ check 204 "$code" "alice revokes her key"
 sleep 2.5   # CACHE_TTL in the test stack
 chat 401 "revoked key is rejected"        gpt-4.1 1 -H "authorization: Bearer $KEY"
 
-echo "== Users: only their own keys, in client applications that allow self-service"
+echo "== Users: only their own keys, in client applications whose group they are in"
 req POST $KEYS "$CAROL" '{"name":"x"}'
-check 403 "$CODE" "carol has no user role"
-req POST /v1/admin/clients/batch-app/api-keys "$(token batch-app svc-1 '&roles=Gateway.User')" '{"name":"x"}'
-check 403 "$CODE" "batch-app does not allow self-service"
+check 403 "$CODE" "carol is in no group"
+req POST $KEYS "$(token chat-app carol '&roles=Gateway.User')" '{"name":"x"}'
+check 403 "$CODE" "the old Gateway.User role grants nothing"
+req POST $KEYS "$(token chat-app carol '&groups=portal-key-users')" '{"name":"x"}'
+check 403 "$CODE" "another client application's group doesn't count"
+req POST $KEYS "$(token chat-app carol '&groups=CHAT-APP-KEY-USERS')" '{"name":"x"}'
+check 403 "$CODE" "groups are compared exactly"
+req POST $KEYS "$(token chat-app alice '&groups_overage=1')" '{"name":"x"}'
+check 403 "$CODE" "a token with too many groups to list (overage)"
+has yes 'too many groups' "...says so"
+req POST /v1/admin/clients/batch-app/api-keys "$(token batch-app svc-1 '&groups=chat-app-key-users')" '{"name":"x"}'
+check 403 "$CODE" "batch-app has no self-service group"
 req GET /v1/admin/clients/batch-app/api-keys "$ALICE"
-check 403 "$CODE" "alice can't use batch-app's keys (no self-service)"
+check 403 "$CODE" "alice can't use batch-app's keys (no self-service group)"
 req GET /v1/admin/clients/nope/api-keys "$ALICE"
 check 403 "$CODE" "...nor an unregistered client application's"
 req GET /v1/admin/clients/chat-app "$ALICE"
@@ -159,7 +170,7 @@ check 200 "$CODE" "alice may name herself as the subject"
 echo "== Users: a key for another client application, picked in the portal"
 # Signed in to the portal, alice creates a key for chat-app: sub is the same user
 # in every client application, so it counts against her own bucket in chat-app.
-ALICE_PORTAL=$(token gateway-portal alice '&roles=Gateway.User')
+ALICE_PORTAL=$(token gateway-portal alice '&groups=chat-app-key-users,portal-key-users')
 req POST $KEYS "$ALICE_PORTAL" '{"name":"from the portal","expires_in_days":7}'
 check 201 "$CODE" "alice creates a chat-app key with her portal token"
 has yes '"client_app_id":"chat-app","subject":"alice","created_by":"alice"' "...for herself, in chat-app"
@@ -169,10 +180,15 @@ chat 200 "the key calls a model as chat-app"  gpt-4.1 5 -H "authorization: Beare
 check "$ALICE_BUCKET" "$(hdr x-backend-saw-bucket)" "...counted against alice's chat-app bucket"
 req GET $KEYS "$ALICE"
 has yes "$PORTAL_KEY_ID" "alice sees it when signed in to chat-app too"
-req GET $KEYS "$(token gateway-portal bob '&roles=Gateway.User')"
+BOB_PORTAL=$(token gateway-portal bob '&groups=chat-app-key-users')
+req GET $KEYS "$BOB_PORTAL"
 has no "$PORTAL_KEY_ID" "bob doesn't see it"
+req GET /v1/admin/clients/gateway-portal/api-keys "$BOB_PORTAL"
+check 403 "$CODE" "bob isn't in gateway-portal's group"
+req GET /v1/admin/clients/gateway-portal/api-keys "$ALICE_PORTAL"
+check 200 "$CODE" "alice is"
 req POST /v1/admin/clients/batch-app/api-keys "$ALICE_PORTAL" '{"name":"x"}'
-check 403 "$CODE" "not in batch-app (no self-service)"
+check 403 "$CODE" "not in batch-app (no self-service group)"
 req DELETE "$KEYS/$PORTAL_KEY_ID" "$ALICE_PORTAL"
 check 204 "$CODE" "alice revokes it from the portal"
 
@@ -182,7 +198,7 @@ check 401 "$CODE" "no token"
 req GET /v1/admin/models "GW_doesnotexist"
 check 401 "$CODE" "an API key"
 req GET /v1/admin/models "$ALICE"
-check 403 "$CODE" "the user role is not enough"
+check 403 "$CODE" "a self-service group is not enough"
 req GET /v1/admin/models "$ADMIN"
 check 200 "$CODE" "admin lists models"
 has yes '"id":"gpt-4o"' "gpt-4o is registered"
@@ -279,7 +295,7 @@ chat 200 "hank's key"                      gpt-4.1 1 -H "authorization: Bearer $
 key_bucket=$(hdr x-backend-saw-bucket)
 chat 200 "hank via OAuth2"                 gpt-4.1 1 -H "authorization: Bearer $(token chat-app hank)"
 check "$key_bucket" "$(hdr x-backend-saw-bucket)" "the key counts against hank's own bucket"
-req GET $KEYS "$(token chat-app hank '&roles=Gateway.User')"
+req GET $KEYS "$(token chat-app hank '&groups=chat-app-key-users')"
 has yes "$HANK_KEY_ID" "hank lists the key the admin made for him"
 req GET $KEYS "$ALICE"
 has no "$HANK_KEY_ID" "alice doesn't see hank's key"
@@ -306,16 +322,30 @@ check 404 "$CODE" "key for an unknown client"
 sleep 2.5   # CACHE_TTL in the test stack
 chat 401 "revoked client key is rejected"  gpt-4.1 1 -H "authorization: Bearer $CLIENT_KEY"
 
-echo "== Admin API: clients and the self-service switch"
+echo "== Admin API: clients and their self-service group"
 req PUT /v1/admin/clients/temp-app "$ADMIN" '{"name":"Temporary"}'
 check 201 "$CODE" "create a client application"
-has yes '"self_service":false' "self-service is off by default"
-req PUT /v1/admin/clients/chat-app "$ADMIN" '{"name":"Chat application","self_service":false}'
-check 200 "$CODE" "switch self-service off for chat-app"
+has yes '"self_service_group":null' "no self-service group by default"
+req PUT /v1/admin/clients/temp-app "$ADMIN" '{"name":"Temporary","self_service":true}'
+check 400 "$CODE" "the old self_service field is refused"
+req PUT /v1/admin/clients/temp-app "$ADMIN" '{"name":"Temporary","self_service_group":"two words"}'
+check 400 "$CODE" "a group with a space is refused"
+req PUT /v1/admin/clients/temp-app "$ADMIN" '{"name":"Temporary","self_service_group":"  "}'
+check 200 "$CODE" "an empty group..."
+has yes '"self_service_group":null' "...is no self-service group"
+req PUT /v1/admin/clients/chat-app "$ADMIN" '{"name":"Chat application","self_service_group":"other-group"}'
+check 200 "$CODE" "give chat-app another group"
+has yes '"self_service_group":"other-group"' "...stored"
 req POST $KEYS "$ALICE" '{"name":"x"}'
 check 403 "$CODE" "alice can no longer create keys"
-req PUT /v1/admin/clients/chat-app "$ADMIN" '{"name":"Chat application","self_service":true}'
-check 200 "$CODE" "switch it back on"
+req POST $KEYS "$(token chat-app ivan '&groups=x,other-group')" '{"name":"x"}'
+check 201 "$CODE" "a member of the new group can, at once"
+req PUT /v1/admin/clients/chat-app "$ADMIN" '{"name":"Chat application"}'
+check 200 "$CODE" "clear chat-app's group"
+req GET $KEYS "$(token chat-app ivan '&groups=other-group')"
+check 403 "$CODE" "...nobody has self-service"
+req PUT /v1/admin/clients/chat-app "$ADMIN" '{"name":"Chat application","self_service_group":"chat-app-key-users"}'
+check 200 "$CODE" "set it back"
 req DELETE /v1/admin/clients/temp-app "$ADMIN"
 check 204 "$CODE" "delete the client application"
 req GET /v1/admin/clients/temp-app "$ADMIN"
@@ -327,16 +357,21 @@ check 401 "$CODE" "/v1/me without a token"
 req GET /v1/me "GW_doesnotexist"
 check 401 "$CODE" "/v1/me with an API key"
 req GET /v1/me "$CAROL"
-check 200 "$CODE" "/v1/me without roles"
+check 200 "$CODE" "/v1/me without roles or groups"
 has yes '"roles":[]' "...no roles"
 has yes '"self_service_clients":[]' "...and no client applications to pick"
 req GET /v1/me "$ALICE"
-has yes '"subject":"alice","client_app":"chat-app","roles":["user"],"self_service":true' "alice: user role, chat-app allows self-service"
+has yes '"subject":"alice","client_app":"chat-app","roles":[],"self_service":true' "alice: no role, self-service in chat-app"
 has yes '"self_service_clients":[{"id":"chat-app","name":"Chat application"},{"id":"gateway-portal","name":"Gateway portal"}]' "...the client applications she may pick, not batch-app"
 req GET /v1/me "$ADMIN"
 has yes '"roles":["admin"],"self_service":false' "admin: admin role, unregistered client"
-req GET /v1/me "$(token batch-app svc-1 '&roles=Gateway.User')"
-has yes '"self_service":false' "batch-app doesn't allow self-service"
+has yes '"groups_overage":false' "...her groups are listed"
+req GET /v1/me "$BOB"
+has yes '"self_service_clients":[{"id":"chat-app","name":"Chat application"}]' "bob: only chat-app"
+req GET /v1/me "$(token batch-app svc-1 '&groups=chat-app-key-users')"
+has yes '"self_service":false,"self_service_clients":[{"id":"chat-app","name":"Chat application"}]' "batch-app has no self-service; chat-app's group still counts"
+req GET /v1/me "$(token chat-app alice '&groups_overage=1')"
+has yes '"self_service":false,"self_service_clients":[],"groups_overage":true' "overage: no client applications, and says why"
 
 echo "== Portal (nginx): security headers, configuration and the API proxy"
 PORTAL=http://localhost:3000
@@ -365,30 +400,27 @@ check 404 "$CODE" "the old /v1/api-keys is gone"
 echo "== Portal sign-in at the fake IdP: authorization code + PKCE"
 V=$(head -c 32 /dev/urandom | openssl base64 -A | tr '+/' '-_' | tr -d '=')
 C=$(printf '%s' "$V" | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '=')
-AUTHZ="response_type=code&client_id=gateway-portal&redirect_uri=$PORTAL/callback&scope=openid%20offline_access&state=s1&code_challenge=$C&code_challenge_method=S256"
+AUTHZ="response_type=code&client_id=gateway-portal&redirect_uri=$PORTAL/callback&scope=openid%20profile%20Gateway.Access&state=s1&code_challenge=$C&code_challenge_method=S256"
 CODE=$(curl -s -o /dev/null -w '%{http_code}' "$IDP/authorize?${AUTHZ/$PORTAL\/callback/https://evil.example/cb}")
 check 400 "$CODE" "an unregistered redirect_uri is refused"
-LOC=$(curl -s -o /dev/null -w '%{redirect_url}' -X POST "$IDP/authorize" -d "$AUTHZ&sub=pat&role=Gateway.User&signin=1")
+LOC=$(curl -s -o /dev/null -w '%{redirect_url}' -X POST "$IDP/authorize" -d "$AUTHZ&sub=pat&groups=portal-key-users&signin=1")
 case "$LOC" in "$PORTAL/callback?code="*"&state=s1"|"$PORTAL/callback?state=s1&code="*) check yes yes "sign-in redirects with a code";; *) check yes no "sign-in redirects with a code: $LOC";; esac
 AUTH_CODE=$(printf '%s' "$LOC" | sed -E 's/.*[?&]code=([^&]+).*/\1/')
 tok() { curl -s -X POST "$IDP/token" -d "grant_type=authorization_code&client_id=gateway-portal&redirect_uri=$PORTAL/callback&code=$AUTH_CODE&code_verifier=$1"; }
 BODY=$(tok wrong-verifier)
 has yes invalid_grant "a wrong code_verifier is refused"
-LOC=$(curl -s -o /dev/null -w '%{redirect_url}' -X POST "$IDP/authorize" -d "$AUTHZ&sub=pat&role=Gateway.User&signin=1")
+LOC=$(curl -s -o /dev/null -w '%{redirect_url}' -X POST "$IDP/authorize" -d "$AUTHZ&sub=pat&groups=portal-key-users&signin=1")
 AUTH_CODE=$(printf '%s' "$LOC" | sed -E 's/.*[?&]code=([^&]+).*/\1/')
 BODY=$(tok "$V")
 has yes '"id_token"' "the code and verifier give an ID token"
-has yes '"refresh_token"' "...and a refresh token (offline_access)"
+has no '"refresh_token"' "...and no refresh token (the portal doesn't request offline_access)"
 PAT=$(field access_token)
-REFRESH=$(field refresh_token)
 BODY=$(tok "$V")
 has yes invalid_grant "a code works once"
 BODY=$(curl -s $PORTAL/v1/me -H "authorization: Bearer $PAT")
-has yes '"subject":"pat","client_app":"gateway-portal","roles":["user"],"self_service":true' "the portal's token is accepted by the gateway"
-BODY=$(curl -s -X POST "$IDP/token" -d "grant_type=refresh_token&client_id=gateway-portal&refresh_token=$REFRESH")
-has yes '"access_token"' "the refresh token gives a new access token"
-BODY=$(curl -s -X POST "$IDP/token" -d "grant_type=refresh_token&client_id=gateway-portal&refresh_token=$REFRESH")
-has yes invalid_grant "a refresh token works once (rotation)"
+has yes '"subject":"pat","client_app":"gateway-portal","roles":[],"self_service":true' "the portal's token, with the groups from the form, is accepted by the gateway"
+BODY=$(curl -s -X POST "$IDP/token" -d "grant_type=refresh_token&client_id=gateway-portal&refresh_token=x")
+has yes unsupported_grant_type "no refresh token grant"
 
 echo "== Access logs"
 # The admin API and /v1/me have no ext_authz: the log takes the sub from the token.

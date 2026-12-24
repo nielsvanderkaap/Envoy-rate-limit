@@ -41,7 +41,7 @@ tests {
 
 docs {
   Users manage their own keys in the admin API, under their own client application
-  (`clientId`): an OAuth2 token with the user role, on a client application with
-  self-service. The key is only shown in this response; it's stored as
+  (`clientId`): an OAuth2 token whose groups claim has the client application's
+  self-service group. The key is only shown in this response; it's stored as
   `apiKey`, its ID as `apiKeyId`.
 }

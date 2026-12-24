@@ -1,5 +1,5 @@
 meta {
-  name: Admin API with the user role (403)
+  name: Admin API without the admin role (403)
   type: http
   seq: 2
 }
@@ -21,5 +21,6 @@ tests {
 }
 
 docs {
-  alice's token (01 Tokens) has the `Gateway.User` role only.
+  alice's token (01 Tokens) has chat-app's self-service group, but not the
+  `Gateway.Admin` role: she may manage her own API keys, nothing else.
 }

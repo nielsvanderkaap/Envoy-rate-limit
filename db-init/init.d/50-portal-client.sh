@@ -1,9 +1,10 @@
 #!/bin/sh
 # Registers the portal (PORTAL_CLIENT_ID, its Entra application ID) as a client
-# application that lets its users manage their own API keys. Only when it isn't
-# registered yet: an administrator's later changes (name, self-service) are kept.
-# It gets no limits here, so keys made in the portal can't call a model until an
-# administrator gives it limits (in the portal: Client applications).
+# application. Only when it isn't registered yet: an administrator's later changes
+# (name, self-service group) are kept. It gets no self-service group and no limits
+# here: users pick the client applications whose self-service group they are in when
+# they create a key in the portal, and the portal itself only needs a group and
+# limits if keys should be made for it (in the portal: Client applications).
 set -eu
 if [ -z "${PORTAL_CLIENT_ID:-}" ]; then
   echo "  no PORTAL_CLIENT_ID: skipped"
@@ -11,7 +12,7 @@ if [ -z "${PORTAL_CLIENT_ID:-}" ]; then
 fi
 export PGDATABASE="$APP_DATABASE"
 $PSQL -v id="$PORTAL_CLIENT_ID" <<'SQL'
-insert into client_applications (id, name, self_service)
-values (:'id', 'Gateway portal', true)
+insert into client_applications (id, name)
+values (:'id', 'Gateway portal')
 on conflict (id) do nothing;
 SQL

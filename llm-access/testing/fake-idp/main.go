@@ -1,12 +1,16 @@
 // Command fake-idp stands in for the OAuth2 authorization server in the local test setup.
 // It serves a JWKS and mints RS256 access tokens on request:
 //
-//	GET /token?client_id=chat-app&sub=alice[&roles=Gateway.User,Gateway.Admin][&aud=...][&ttl=3600]
+//	GET /token?client_id=chat-app&sub=alice[&roles=Gateway.Admin][&groups=g1,g2][&groups_overage=1][&aud=...][&ttl=3600]
+//
+// groups_overage=1 leaves the groups claim out and points to Microsoft Graph instead,
+// like Entra ID for a user in more than 200 groups.
 //
 // For the portal (a browser app) it is also a minimal OpenID Connect provider:
 // discovery, the authorization code flow with PKCE (S256 only) on a sign-in form
-// where you type any user and pick roles, refresh tokens and logout. Sign-ins are
-// remembered in a cookie until logout, like an IdP session.
+// where you type any user and their groups and pick roles, and logout. No refresh
+// tokens: the portal doesn't use them. Sign-ins are remembered in a cookie until
+// logout, like an IdP session.
 //
 // Settings (environment):
 //
@@ -47,8 +51,8 @@ const (
 	accessTTL   = 15 * time.Minute
 )
 
-// The roles the sign-in form offers.
-var formRoles = []string{"Gateway.User", "Gateway.Admin"}
+// The roles the sign-in form offers. Self-service API keys go by group instead.
+var formRoles = []string{"Gateway.Admin"}
 
 type server struct {
 	key          *rsa.PrivateKey
@@ -57,14 +61,17 @@ type server struct {
 
 	mu       sync.Mutex
 	codes    map[string]grant // authorization codes: one use, 60 s
-	refresh  map[string]grant // refresh tokens: rotated on every use
 	sessions map[string]user  // sign-in sessions, by cookie value
 }
 
 type user struct {
-	Sub   string
-	Name  string
-	Roles []string
+	Sub    string
+	Name   string
+	Roles  []string
+	Groups []string // like Entra's groups claim: group object IDs
+	// Too many groups for the token: the groups claim is left out, and
+	// _claim_names/_claim_sources point to Microsoft Graph, like Entra ID.
+	GroupsOverage bool
 }
 
 type grant struct {
@@ -87,7 +94,6 @@ func main() {
 		publicURL:    strings.TrimRight(env("FAKE_IDP_PUBLIC_URL", "http://localhost:9000"), "/"),
 		redirectURIs: strings.Split(env("FAKE_IDP_REDIRECT_URIS", "http://localhost:3000/callback,http://localhost:3000/signed-out"), ","),
 		codes:        map[string]grant{},
-		refresh:      map[string]grant{},
 		sessions:     map[string]user{},
 	}
 
@@ -122,12 +128,12 @@ func (s *server) discovery(w http.ResponseWriter, _ *http.Request) {
 		"end_session_endpoint":                  s.publicURL + "/logout",
 		"response_types_supported":              []string{"code"},
 		"response_modes_supported":              []string{"query"},
-		"grant_types_supported":                 []string{"authorization_code", "refresh_token"},
+		"grant_types_supported":                 []string{"authorization_code"},
 		"code_challenge_methods_supported":      []string{"S256"},
 		"subject_types_supported":               []string{"public"},
 		"id_token_signing_alg_values_supported": []string{"RS256"},
 		"token_endpoint_auth_methods_supported": []string{"none"},
-		"scopes_supported":                      []string{"openid", "profile", "offline_access", "Gateway.Access"},
+		"scopes_supported":                      []string{"openid", "profile", "Gateway.Access"},
 	})
 }
 
@@ -138,11 +144,8 @@ func (s *server) testToken(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		ttl = 3600
 	}
-	var roles []string
-	if v := q.Get("roles"); v != "" {
-		roles = strings.Split(v, ",")
-	}
-	signed, err := s.accessToken(q.Get("client_id"), user{Sub: q.Get("sub"), Roles: roles},
+	u := user{Sub: q.Get("sub"), Roles: list(q.Get("roles")), Groups: list(q.Get("groups")), GroupsOverage: q.Get("groups_overage") == "1"}
+	signed, err := s.accessToken(q.Get("client_id"), u,
 		cmpOr(q.Get("aud"), audience), "", time.Duration(ttl)*time.Second)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -165,6 +168,13 @@ func (s *server) accessToken(clientID string, u user, aud, scope string, ttl tim
 	}
 	if len(u.Roles) > 0 {
 		claims["roles"] = u.Roles // like Entra's app roles
+	}
+	if u.GroupsOverage {
+		claims["_claim_names"] = map[string]string{"groups": "src1"}
+		claims["_claim_sources"] = map[string]any{"src1": map[string]string{
+			"endpoint": "https://graph.microsoft.com/v1.0/users/" + u.Sub + "/getMemberObjects"}}
+	} else if len(u.Groups) > 0 {
+		claims["groups"] = u.Groups
 	}
 	if scope != "" {
 		claims["scope"] = scope
@@ -190,6 +200,7 @@ var signInPage = template.Must(template.New("").Parse(`<!DOCTYPE html>
 <p><label>User (sub) <input name="sub" value="{{.Sub}}" required autofocus></label></p>
 <p><label>Name <input name="name" value="{{.Name}}"></label></p>
 {{range .Roles}}<p><label><input type="checkbox" name="role" value="{{.}}"> {{.}}</label></p>{{end}}
+<p><label>Groups (comma-separated) <input name="groups" value="{{.Groups}}"></label></p>
 <p><button type="submit" name="signin" value="1">Sign in</button></p>
 </form>
 </body></html>`))
@@ -224,7 +235,8 @@ func (s *server) authorize(w http.ResponseWriter, r *http.Request) {
 	var u user
 	var signedIn bool
 	if r.Method == http.MethodPost && r.Form.Get("signin") != "" {
-		u = user{Sub: strings.TrimSpace(r.Form.Get("sub")), Name: strings.TrimSpace(r.Form.Get("name")), Roles: r.Form["role"]}
+		u = user{Sub: strings.TrimSpace(r.Form.Get("sub")), Name: strings.TrimSpace(r.Form.Get("name")), Roles: r.Form["role"],
+			Groups: list(r.Form.Get("groups"))}
 		signedIn = u.Sub != ""
 		if signedIn {
 			s.startSession(w, u)
@@ -249,7 +261,7 @@ func (s *server) authorize(w http.ResponseWriter, r *http.Request) {
 		// form-action also covers the redirect after the POST, back to the client.
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; form-action 'self' "+s.redirectOrigins()+"; frame-ancestors 'none'")
 		_ = signInPage.Execute(w, map[string]any{"ClientID": p["client_id"], "Params": params, "Roles": formRoles,
-			"Sub": u.Sub, "Name": u.Name, "Error": map[bool]string{true: "Enter a user."}[r.Method == http.MethodPost]})
+			"Sub": u.Sub, "Name": u.Name, "Groups": strings.Join(u.Groups, ","), "Error": map[bool]string{true: "Enter a user."}[r.Method == http.MethodPost]})
 		return
 	}
 
@@ -280,41 +292,34 @@ func (s *server) startSession(w http.ResponseWriter, u user) {
 	http.SetCookie(w, &http.Cookie{Name: sessionName, Value: id, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode})
 }
 
-// token is the token endpoint for the browser flows (public clients: no secret).
+// token is the token endpoint for the browser flows (public clients: no secret):
+// the authorization code grant only.
 func (s *server) token(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
 		tokenError(w, "invalid_request", "form body expected")
 		return
 	}
 	f := r.PostForm
-	var g grant
-	var ok bool
-	s.mu.Lock()
-	switch f.Get("grant_type") {
-	case "authorization_code":
-		g, ok = s.codes[f.Get("code")]
-		delete(s.codes, f.Get("code"))
-	case "refresh_token":
-		g, ok = s.refresh[f.Get("refresh_token")]
-		delete(s.refresh, f.Get("refresh_token"))
-	default:
-		s.mu.Unlock()
-		tokenError(w, "unsupported_grant_type", "authorization_code or refresh_token")
+	if f.Get("grant_type") != "authorization_code" {
+		tokenError(w, "unsupported_grant_type", "authorization_code only")
 		return
 	}
+	s.mu.Lock()
+	g, ok := s.codes[f.Get("code")]
+	delete(s.codes, f.Get("code"))
 	s.mu.Unlock()
 
 	switch {
 	case !ok || time.Now().After(g.Expires):
-		tokenError(w, "invalid_grant", "unknown, used or expired code or refresh token")
+		tokenError(w, "invalid_grant", "unknown, used or expired code")
 		return
 	case g.ClientID != f.Get("client_id"):
 		tokenError(w, "invalid_grant", "issued to another client")
 		return
-	case f.Get("grant_type") == "authorization_code" && g.RedirectURI != f.Get("redirect_uri"):
+	case g.RedirectURI != f.Get("redirect_uri"):
 		tokenError(w, "invalid_grant", "redirect_uri differs from the authorization request")
 		return
-	case f.Get("grant_type") == "authorization_code" && !pkceMatches(f.Get("code_verifier"), g.CodeChallenge):
+	case !pkceMatches(f.Get("code_verifier"), g.CodeChallenge):
 		tokenError(w, "invalid_grant", "code_verifier doesn't match the code_challenge")
 		return
 	}
@@ -330,21 +335,13 @@ func (s *server) token(w http.ResponseWriter, r *http.Request) {
 		now := time.Now()
 		claims := jwt.MapClaims{"iss": issuer, "aud": g.ClientID, "sub": g.Sub, "iat": now.Unix(), "exp": now.Add(accessTTL).Unix(),
 			"name": cmpOr(g.Name, g.Sub), "preferred_username": g.Sub}
-		if g.Nonce != "" && f.Get("grant_type") == "authorization_code" {
+		if g.Nonce != "" {
 			claims["nonce"] = g.Nonce
 		}
 		if res["id_token"], err = s.sign(claims); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-	}
-	if slices.Contains(scopes, "offline_access") {
-		rt := randomString()
-		g.Expires = time.Now().Add(24 * time.Hour)
-		s.mu.Lock()
-		s.refresh[rt] = g
-		s.mu.Unlock()
-		res["refresh_token"] = rt
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, res)
@@ -409,6 +406,17 @@ func randomString() string {
 		panic(err)
 	}
 	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// list splits a comma-separated list, leaving out empty items.
+func list(s string) []string {
+	var out []string
+	for _, v := range strings.Split(s, ",") {
+		if v = strings.TrimSpace(v); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 func env(k, def string) string { return cmpOr(os.Getenv(k), def) }

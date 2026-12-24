@@ -41,7 +41,13 @@ export function ClientDetail() {
               <h1>{c.name}</h1>
               <p className="muted">
                 <code>{c.id}</code> · created {fmtDate(c.created_at)} ·{' '}
-                {c.self_service ? <Badge kind="ok">self-service API keys</Badge> : <Badge kind="off">no self-service</Badge>}
+                {c.self_service_group ? (
+                  <span title="Members of this group may manage their own API keys">
+                    self-service group <code>{c.self_service_group}</code>
+                  </span>
+                ) : (
+                  <Badge kind="off">no self-service</Badge>
+                )}
               </p>
             </div>
             <div className="row-actions">

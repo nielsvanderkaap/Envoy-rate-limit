@@ -199,22 +199,27 @@ func (s *Store) DeleteModel(ctx context.Context, id string) error {
 type ClientApp struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
-	// Users with the user role may manage their own API keys for this client.
-	SelfService bool      `json:"self_service"`
-	CreatedAt   time.Time `json:"created_at"`
+	// Members of this group (a value of the access token's groups claim) may manage
+	// their own API keys for this client. nil: no self-service.
+	SelfServiceGroup *string   `json:"self_service_group"`
+	CreatedAt        time.Time `json:"created_at"`
 }
 
-const clientColumns = `id, name, self_service, created_at`
+const clientColumns = `id, name, self_service_group, created_at`
 
 func (s *Store) ClientApps(ctx context.Context) ([]ClientApp, error) {
 	rows, _ := s.pool.Query(ctx, `select `+clientColumns+` from client_applications order by id`)
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[ClientApp])
 }
 
-// SelfServiceClientApps returns the client applications whose users may manage their
-// own API keys, by name.
-func (s *Store) SelfServiceClientApps(ctx context.Context) ([]ClientApp, error) {
-	rows, _ := s.pool.Query(ctx, `select `+clientColumns+` from client_applications where self_service order by name, id`)
+// SelfServiceClientApps returns the client applications in which members of any of
+// groups may manage their own API keys, by name.
+func (s *Store) SelfServiceClientApps(ctx context.Context, groups []string) ([]ClientApp, error) {
+	if len(groups) == 0 {
+		return []ClientApp{}, nil
+	}
+	rows, _ := s.pool.Query(ctx, `select `+clientColumns+` from client_applications
+		where self_service_group = any($1) order by name, id`, groups)
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[ClientApp])
 }
 
@@ -226,10 +231,10 @@ func (s *Store) ClientApp(ctx context.Context, id string) (ClientApp, error) {
 // PutClientApp creates or updates a client application. created reports whether it is new.
 func (s *Store) PutClientApp(ctx context.Context, c ClientApp) (_ ClientApp, created bool, err error) {
 	err = s.pool.QueryRow(ctx, `
-		insert into client_applications (id, name, self_service) values ($1, $2, $3)
-		on conflict (id) do update set name = excluded.name, self_service = excluded.self_service
-		returning `+clientColumns+`, xmax = 0`, c.ID, c.Name, c.SelfService).
-		Scan(&c.ID, &c.Name, &c.SelfService, &c.CreatedAt, &created)
+		insert into client_applications (id, name, self_service_group) values ($1, $2, $3)
+		on conflict (id) do update set name = excluded.name, self_service_group = excluded.self_service_group
+		returning `+clientColumns+`, xmax = 0`, c.ID, c.Name, c.SelfServiceGroup).
+		Scan(&c.ID, &c.Name, &c.SelfServiceGroup, &c.CreatedAt, &created)
 	return c, created, err
 }
 

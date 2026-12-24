@@ -9,9 +9,11 @@
 //     provider's session lasts.
 //   - sessionStorage holds only the PKCE verifier and state during the redirect, and
 //     oidc-client-ts removes them on return.
-//   - Access tokens are renewed with the refresh token (offline_access) when they are
-//     about to expire, never with a hidden iframe: the CSP forbids frames, and
-//     third-party cookies are going away.
+//   - Access tokens aren't renewed: no refresh tokens (the portal doesn't request
+//     offline_access) and no hidden iframe (the CSP forbids frames, and third-party
+//     cookies are going away). When the access token expires, the user signs in
+//     again, which is a redirect without a prompt while the identity provider's
+//     session lasts.
 //   - Only same-origin paths are accepted as the place to return to after sign-in.
 import { InMemoryWebStorage, User, UserManager, WebStorageStateStore } from 'oidc-client-ts'
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
@@ -29,7 +31,7 @@ function createUserManager(cfg: PortalConfig): UserManager {
     post_logout_redirect_uri: `${window.location.origin}/signed-out`,
     userStore: new WebStorageStateStore({ store: new InMemoryWebStorage() }),
     stateStore: new WebStorageStateStore({ store: window.sessionStorage, prefix: 'portal.oidc.' }),
-    automaticSilentRenew: false, // renewed on demand in getToken, with the refresh token
+    automaticSilentRenew: false, // no refresh tokens, no iframes: see getToken
     monitorSession: false, // would need the IdP's check-session iframe
     loadUserInfo: false, // the profile comes from the ID token
     staleStateAgeInSeconds: 300,
@@ -57,7 +59,7 @@ export interface Session {
   /** Display name from the ID token. */
   name: string
   isAdmin: boolean
-  /** May manage their own API keys: the user role, and at least one client app with self-service. */
+  /** May manage their own API keys: in at least one client app whose self-service group they are in. */
   canManageOwnKeys: boolean
   /** The access token expired and couldn't be renewed. */
   expired: boolean
@@ -86,23 +88,12 @@ export function AuthProvider({ config, children }: { config: PortalConfig; child
     um.signinRedirect({ state: { returnTo } }).catch((e: unknown) => setState({ kind: 'error', message: errorText(e) }))
   }, [um])
 
-  // A valid access token, renewed with the refresh token when it has less than a
-  // minute left. Without one the session has expired: the user signs in again.
-  // One refresh at a time: refresh tokens are single-use where the IdP rotates them.
-  const refreshing = useRef<Promise<User | null> | null>(null)
+  // The access token until it expires (a few seconds early, so it doesn't expire on
+  // the way). It isn't renewed: then the session has expired and the user signs in
+  // again.
   const getToken = useCallback(async () => {
-    let user = await um.getUser()
-    if (user && (user.expires_in ?? 0) < 60) {
-      if (!user.refresh_token) user = null
-      else {
-        refreshing.current ??= um
-          .signinSilent()
-          .catch(() => null)
-          .finally(() => (refreshing.current = null))
-        user = await refreshing.current
-      }
-    }
-    if (!user || user.expired) {
+    const user = await um.getUser()
+    if (!user || (user.expires_in ?? 0) < 10) {
       setExpired(true)
       throw new ApiError(401, 'Your session has expired. Sign in again.')
     }
@@ -185,7 +176,7 @@ export function AuthProvider({ config, children }: { config: PortalConfig; child
     api,
     name: String(user.profile.name ?? user.profile.preferred_username ?? me.subject),
     isAdmin: me.roles.includes('admin'),
-    canManageOwnKeys: me.roles.includes('user') && me.self_service_clients.length > 0,
+    canManageOwnKeys: me.self_service_clients.length > 0,
     expired,
     signIn,
     signOut,

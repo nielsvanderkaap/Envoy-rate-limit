@@ -17,9 +17,9 @@ import (
 )
 
 // API keys of a client application's users and of the client application itself.
-// Administrators manage all of them. A user (the user role, without the admin role)
-// manages only their own, in any client application that allows self-service:
-// authorized has checked the client application in the path, and ownKeys limits
+// Administrators manage all of them. A user (without the admin role) manages only
+// their own, in each client application whose self-service group they are a member
+// of: authorized has checked the client application in the path, and ownKeys limits
 // each request to the user's keys. sub identifies the user in every client
 // application, so a key a user creates in one counts against the same bucket as
 // their own sign-ins to it.

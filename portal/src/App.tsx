@@ -63,22 +63,22 @@ function Home() {
   const { me, isAdmin, canManageOwnKeys } = useSession()
   if (canManageOwnKeys) return <Navigate to="/keys" replace />
   if (isAdmin) return <Navigate to="/admin/models" replace />
-  return <NoAccess roles={me.roles} />
+  return <NoAccess groupsOverage={me.groups_overage} />
 }
 
-function NoAccess({ roles }: { roles: string[] }) {
+function NoAccess({ groupsOverage }: { groupsOverage: boolean }) {
   return (
     <section>
       <h1>Nothing to manage yet</h1>
-      {roles.includes('user') ? (
+      {groupsOverage ? (
         <p>
-          You have the user role, but no client application allows self-service API keys yet. Ask an administrator to allow it for the
-          client application you need.
+          You are a member of too many groups (over 200) for your sign-in to list them, so the gateway can't tell which client
+          applications you may manage API keys for. Ask your administrator.
         </p>
       ) : (
         <p>
-          To manage your own API keys you need the <strong>Gateway.User</strong> role; administrators need <strong>Gateway.Admin</strong>.
-          Ask your administrator to assign one to you, then sign out and in again.
+          To manage your own API keys, you need to be a member of a client application's self-service group; administrators need the{' '}
+          <strong>Gateway.Admin</strong> role. Ask your administrator to add you, then sign out and in again.
         </p>
       )}
     </section>
@@ -92,5 +92,5 @@ function RequireAdmin({ children }: { children: ReactNode }) {
 
 function RequireOwnKeys({ children }: { children: ReactNode }) {
   const { me, canManageOwnKeys } = useSession()
-  return canManageOwnKeys ? children : <NoAccess roles={me.roles} />
+  return canManageOwnKeys ? children : <NoAccess groupsOverage={me.groups_overage} />
 }

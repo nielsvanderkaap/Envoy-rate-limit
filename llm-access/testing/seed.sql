@@ -1,15 +1,17 @@
 -- Example configuration used by the local test setup. All limits are per calendar month.
 
--- chat-app lets its users (with the Gateway.User role) manage their own API keys;
--- batch-app doesn't.
-insert into client_applications (id, name, self_service) values
-    ('chat-app',  'Chat application', true),
-    ('batch-app', 'Batch summariser', false);
+-- Members of the group chat-app-key-users (in the token's groups claim) may manage
+-- their own API keys in chat-app; batch-app has no self-service. On Entra ID, a
+-- group is named by its object ID.
+insert into client_applications (id, name, self_service_group) values
+    ('chat-app',  'Chat application', 'chat-app-key-users'),
+    ('batch-app', 'Batch summariser', null);
 
--- The portal (portal/). Its users manage their own API keys there, for any
--- client application with self-service: gateway-portal itself or chat-app.
-insert into client_applications (id, name, self_service) values
-    ('gateway-portal', 'Gateway portal', true);
+-- The portal (portal/). Its users manage their own API keys there, for each client
+-- application whose group they are in: gateway-portal itself (portal-key-users) or
+-- chat-app (chat-app-key-users).
+insert into client_applications (id, name, self_service_group) values
+    ('gateway-portal', 'Gateway portal', 'portal-key-users');
 
 -- Models that can be called.
 insert into models (id, description) values

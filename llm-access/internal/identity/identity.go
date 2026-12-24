@@ -1,8 +1,8 @@
 // Package identity is who an OAuth2 access token says the caller is: subject,
-// client application and gateway roles. ext_authz reads it for LLM calls. The admin
-// API and /v1/me authorize with it themselves: Envoy's jwt_authn validates their
-// access token and forwards its payload in HeaderPayload (ext_authz doesn't run on
-// those routes), and Require turns that into a Caller.
+// client application, gateway roles and groups. ext_authz reads it for LLM calls.
+// The admin API and /v1/me authorize with it themselves: Envoy's jwt_authn validates
+// their access token and forwards its payload in HeaderPayload (ext_authz doesn't
+// run on those routes), and Require turns that into a Caller.
 package identity
 
 import (
@@ -21,31 +21,37 @@ import (
 // client-sent value before jwt_authn runs, so only a validated payload gets here.
 const HeaderPayload = "x-jwt-payload"
 
-// Gateway roles, mapped from the configured role values in the roles claim. API
-// keys have no roles.
-const (
-	RoleAdmin = "admin" // the admin API
-	RoleUser  = "user"  // their own API keys in the admin API, in any client application that allows it
-)
+// RoleAdmin is the only gateway role, mapped from the configured role value in the
+// roles claim: the admin API. Users may manage their own API keys by group
+// membership instead (Caller.Groups). API keys have no roles or groups.
+const RoleAdmin = "admin"
 
 type Config struct {
 	ClientIDClaims []string // first non-empty claim wins, e.g. client_id, azp
 	RolesClaim     string   // e.g. roles
 	AdminRole      string   // role value of RoleAdmin, e.g. Gateway.Admin
-	UserRole       string   // role value of RoleUser, e.g. Gateway.User
+	GroupsClaim    string   // e.g. groups
 }
 
 // Caller is the subject of a validated access token.
 type Caller struct {
 	Subject   string
 	ClientApp string   // empty when no client id claim is set
-	Roles     []string // RoleAdmin and/or RoleUser, in that order
+	Roles     []string // RoleAdmin, or none
+	Groups    []string // the groups claim's values, as they are
+	// The token has too many groups to carry them (Entra ID: over 200 in a JWT) and
+	// points to Microsoft Graph instead: Groups is empty, but the caller may well be
+	// in a group. Group checks refuse such a caller rather than look the groups up.
+	GroupsOverage bool
 }
 
 func (c Caller) HasRole(role string) bool { return slices.Contains(c.Roles, role) }
 
-// FromClaims reads a token's claims. The roles claim may be a list or a
-// space-separated string; values other than the admin and user roles are ignored.
+// InGroup reports whether the token lists group; never for an empty group.
+func (c Caller) InGroup(group string) bool { return group != "" && slices.Contains(c.Groups, group) }
+
+// FromClaims reads a token's claims. The roles and groups claims may be a list or a
+// space-separated string; role values other than the admin role are ignored.
 func (cfg Config) FromClaims(claims map[string]any) Caller {
 	c := Caller{}
 	c.Subject, _ = claims["sub"].(string)
@@ -54,8 +60,19 @@ func (cfg Config) FromClaims(claims map[string]any) Caller {
 			break
 		}
 	}
+	if slices.Contains(stringList(claims[cfg.RolesClaim]), cfg.AdminRole) {
+		c.Roles = append(c.Roles, RoleAdmin)
+	}
+	c.Groups = stringList(claims[cfg.GroupsClaim])
+	c.GroupsOverage = groupsOverage(claims, cfg.GroupsClaim)
+	return c
+}
+
+// stringList reads a claim that is a list of strings or a space-separated string.
+// Other values in a list are skipped.
+func stringList(claim any) []string {
 	var values []string
-	switch x := claims[cfg.RolesClaim].(type) {
+	switch x := claim.(type) {
 	case []any:
 		for _, v := range x {
 			if s, ok := v.(string); ok {
@@ -65,13 +82,20 @@ func (cfg Config) FromClaims(claims map[string]any) Caller {
 	case string:
 		values = strings.Fields(x)
 	}
-	if slices.Contains(values, cfg.AdminRole) {
-		c.Roles = append(c.Roles, RoleAdmin)
+	return values
+}
+
+// groupsOverage reports Entra ID's groups overage indication: the claim is left out
+// and _claim_names maps it to a source (access and ID tokens), or hasgroups is true
+// (implicit flow).
+func groupsOverage(claims map[string]any, groupsClaim string) bool {
+	if names, ok := claims["_claim_names"].(map[string]any); ok {
+		if _, ok := names[groupsClaim]; ok {
+			return true
+		}
 	}
-	if slices.Contains(values, cfg.UserRole) {
-		c.Roles = append(c.Roles, RoleUser)
-	}
-	return c
+	has, _ := claims["hasgroups"].(bool)
+	return has
 }
 
 type ctxKey struct{}

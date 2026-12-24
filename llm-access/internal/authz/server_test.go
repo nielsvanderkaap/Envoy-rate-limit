@@ -19,7 +19,7 @@ func testServer() *Server {
 		ClientIDClaims: []string{"client_id", "azp"},
 		RolesClaim:     "roles",
 		AdminRole:      "Gateway.Admin",
-		UserRole:       "Gateway.User",
+		GroupsClaim:    "groups",
 	}}
 }
 

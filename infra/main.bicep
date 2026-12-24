@@ -293,29 +293,34 @@ var otlpLogsEndpoint = useAzureMonitor
 // host <app name>.<environment default domain>. Its redirect URIs need it.
 var portalUrl = 'https://${names.portalApp}.${containerAppsEnvironment.outputs.defaultDomain}'
 
-module entraPortalApp 'modules/entra-portal-app.bicep' = if (deployPortal && empty(entraPortalAppId)) {
-  name: 'entraPortalApp'
-  params: {
-    uniqueName: names.entraPortalApp
-    displayName: entraPortalAppDisplayName
-    portalUrl: portalUrl
-  }
-}
-
-var portalAppId = !deployPortal ? '' : empty(entraPortalAppId) ? entraPortalApp!.outputs.appId : entraPortalAppId
-
+// Clients of the gateway, the portal included, get its scope only through an
+// administrator's consent: nothing is pre-authorized.
 module entraApp 'modules/entra-app.bicep' = if (empty(entraApiAppId)) {
   name: 'entraApp'
   params: {
     uniqueName: names.entraApp
     displayName: entraAppDisplayName
     appRoleAssignmentRequired: entraAppRoleAssignmentRequired
-    // The portal gets tokens for the gateway without a consent prompt.
-    preAuthorizedClientAppIds: deployPortal ? [portalAppId] : []
   }
 }
 
 var apiAppId = empty(entraApiAppId) ? entraApp!.outputs.appId : entraApiAppId
+
+module entraPortalApp 'modules/entra-portal-app.bicep' = if (deployPortal && empty(entraPortalAppId)) {
+  name: 'entraPortalApp'
+  params: {
+    uniqueName: names.entraPortalApp
+    displayName: entraPortalAppDisplayName
+    portalUrl: portalUrl
+    // Declares Gateway.Access, so an administrator's consent on the portal covers
+    // it. With an existing gateway app the scope's ID isn't known: add it by hand.
+    gatewayAppId: apiAppId
+    gatewayScopeId: empty(entraApiAppId) ? entraApp!.outputs.scopeId : ''
+  }
+}
+
+var portalAppId = !deployPortal ? '' : empty(entraPortalAppId) ? entraPortalApp!.outputs.appId : entraPortalAppId
+
 var apiIdentifierUri = empty(entraApiAppId) ? entraApp!.outputs.identifierUri : entraApiIdentifierUri
 // Scopes of the gateway's API: <application ID URI, or the app ID>/<scope>. An
 // existing app registration (entraApiAppId) must have the delegated scope Gateway.Access.
@@ -742,9 +747,9 @@ module portalApp 'br/public:avm/res/app/container-app:0.23.1' = if (deployApps &
             env: [
               { name: 'PORTAL_OIDC_AUTHORITY', value: '${loginEndpoint}${tenant().tenantId}/v2.0' }
               { name: 'PORTAL_OIDC_CLIENT_ID', value: portalAppId }
-              // offline_access: refresh tokens. The gateway's scope makes the access
-              // token's audience the gateway.
-              { name: 'PORTAL_OIDC_SCOPE', value: 'openid profile offline_access ${apiUserScope}' }
+              // No offline_access: the portal uses no refresh tokens. The gateway's
+              // scope makes the access token's audience the gateway.
+              { name: 'PORTAL_OIDC_SCOPE', value: 'openid profile ${apiUserScope}' }
               { name: 'PORTAL_API_UPSTREAM', value: 'https://${envoyApp!.outputs.fqdn}' }
             ]
             probes: [
@@ -789,7 +794,7 @@ module dbInitJob 'br/public:avm/res/app/job:0.7.2' = if (deployApps) {
           { name: 'APP_ROLE_OBJECT_ID', value: llmAccessApp!.outputs.systemAssignedMIPrincipalId! }
           { name: 'APP_ROLE_TYPE', value: 'service' }
         ], deployPortal ? [
-          // Registers the portal as a client application with self-service API keys.
+          // Registers the portal as a client application (no self-service group).
           { name: 'PORTAL_CLIENT_ID', value: portalAppId }
         ] : [])
       }

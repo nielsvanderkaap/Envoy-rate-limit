@@ -1,7 +1,7 @@
 // Package admin is the management API (/v1/admin/...): models with their global
 // limits, client applications with their limits, and API keys. Administrators may
-// use all of it. Users with the user role may manage their own API keys, and only
-// those, in any client application that allows self-service
+// use all of it. Users may manage their own API keys, and only those, in each
+// client application whose self-service group they are a member of
 // (/v1/admin/clients/{client}/api-keys). This package does all of that
 // authorization itself (authorized); ext_authz doesn't run here. It runs behind
 // Envoy, whose jwt_authn validates the access token and forwards its payload
@@ -57,26 +57,31 @@ func (h *Handler) Register(mux *http.ServeMux) {
 
 // authorized authorizes every admin API request and logs every change with the
 // caller's sub. It needs an OAuth2 access token with a sub claim (identity.Require).
-// Administrators may call everything. With users set, so may users with the user
-// role, when the client application in the path allows self-service: read on every
-// request, so switching self-service off takes effect at once. The token's client
-// application doesn't matter, nor whether it is registered: sub identifies the user
-// in every client application.
+// Administrators may call everything. With users set, so may members of the self-
+// service group of the client application in the path (the token's groups claim).
+// The group is read on every request, so changing or clearing it takes effect at
+// once; a change of membership takes effect with the user's next token. The token's
+// client application doesn't matter, nor whether it is registered: sub identifies
+// the user in every client application.
 func (h *Handler) authorized(next http.HandlerFunc, users bool) http.Handler {
 	return h.Identity.Require(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, _ := identity.FromContext(r.Context())
 		if !c.HasRole(identity.RoleAdmin) {
-			if !users || !c.HasRole(identity.RoleUser) {
+			if !users {
 				httpapi.WriteError(w, http.StatusForbidden, "the admin API requires the admin role")
 				return
 			}
 			app, err := h.Store.ClientApp(r.Context(), r.PathValue("client"))
 			switch {
-			case errors.Is(err, store.ErrNotFound) || (err == nil && !app.SelfService):
-				httpapi.WriteError(w, http.StatusForbidden, "users can only manage API keys in client applications that allow self-service")
-				return
-			case err != nil:
+			case err != nil && !errors.Is(err, store.ErrNotFound):
 				respond(w, "read the client application", 0, nil, err)
+				return
+			case err == nil && app.SelfServiceGroup != nil && c.InGroup(*app.SelfServiceGroup):
+			case c.GroupsOverage:
+				httpapi.WriteError(w, http.StatusForbidden, "your access token has too many groups to list them (over 200); ask an administrator")
+				return
+			default:
+				httpapi.WriteError(w, http.StatusForbidden, "users can only manage their own API keys in client applications whose self-service group they are a member of")
 				return
 			}
 		}
@@ -146,8 +151,10 @@ func (h *Handler) deleteModel(w http.ResponseWriter, r *http.Request) {
 // --- Client applications ------------------------------------------------------
 
 type clientRequest struct {
-	Name        string `json:"name"`
-	SelfService bool   `json:"self_service"`
+	Name string `json:"name"`
+	// Members of this group (a value of the groups claim; on Entra ID the group's
+	// object ID) may manage their own API keys. null or empty: no self-service.
+	SelfServiceGroup *string `json:"self_service_group"`
 }
 
 func (h *Handler) listClients(w http.ResponseWriter, r *http.Request) {
@@ -179,7 +186,16 @@ func (h *Handler) putClient(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, http.StatusBadRequest, "name is required (at most 200 characters)")
 		return
 	}
-	c, created, err := h.Store.PutClientApp(r.Context(), store.ClientApp{ID: id, Name: req.Name, SelfService: req.SelfService})
+	if req.SelfServiceGroup != nil {
+		if g := strings.TrimSpace(*req.SelfServiceGroup); g == "" {
+			req.SelfServiceGroup = nil
+		} else if !validGroup(w, g) {
+			return
+		} else {
+			req.SelfServiceGroup = &g
+		}
+	}
+	c, created, err := h.Store.PutClientApp(r.Context(), store.ClientApp{ID: id, Name: req.Name, SelfServiceGroup: req.SelfServiceGroup})
 	respond(w, "put client", createdOrOK(created), c, err)
 }
 
@@ -263,6 +279,16 @@ func validID(w http.ResponseWriter, what, id string) bool {
 		!strings.ContainsFunc(id, func(r rune) bool { return unicode.IsSpace(r) || !unicode.IsPrint(r) })
 	if !ok {
 		httpapi.WriteError(w, http.StatusBadRequest, what+" must be 1 to 200 printable characters without spaces, and not *")
+	}
+	return ok
+}
+
+// validGroup accepts 1 to 200 printable characters without spaces: a value of the
+// groups claim. Not checked against the directory; on Entra ID, a group object ID.
+func validGroup(w http.ResponseWriter, g string) bool {
+	ok := len(g) <= 200 && !strings.ContainsFunc(g, func(r rune) bool { return unicode.IsSpace(r) || !unicode.IsPrint(r) })
+	if !ok {
+		httpapi.WriteError(w, http.StatusBadRequest, "self_service_group must be at most 200 printable characters without spaces")
 	}
 	return ok
 }

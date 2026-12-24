@@ -108,5 +108,7 @@ echo "Token scope:    $(output entraApiScope)"
 echo "Token endpoint: $(output entraTokenEndpoint)"
 if [ -n "$portal_app" ]; then
   echo "Portal:         $(output portalUrl)"
-  echo "Portal app ID:  $(output entraPortalAppId) (registered as a client application with self-service; give it limits)"
+  echo "Portal app ID:  $(output entraPortalAppId)"
+  echo "                An administrator grants consent on its app registration (API permissions),"
+  echo "                or nobody can sign in: Gateway.Access is admin-consent only."
 fi

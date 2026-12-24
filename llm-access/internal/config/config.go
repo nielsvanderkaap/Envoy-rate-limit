@@ -44,9 +44,11 @@ type Auth struct {
 	// Role value of administrators: the admin API (models, client applications,
 	// limits, everyone's API keys).
 	AdminRole string `env:"ACCESS_AUTH_ADMIN_ROLE"`
-	// Role value of users who may manage their own API keys, for client
-	// applications that allow self-service.
-	UserRole string `env:"ACCESS_AUTH_USER_ROLE"`
+	// JWT claim with the groups the caller is a member of (Entra ID: group object
+	// IDs, transitive memberships included): a list, or a space-separated string.
+	// Members of a client application's self-service group may manage their own API
+	// keys in it.
+	GroupsClaim string `env:"ACCESS_AUTH_GROUPS_CLAIM"`
 }
 
 type Cache struct {
@@ -66,7 +68,7 @@ func Default() Config {
 			ClientIDClaims: []string{"client_id", "azp"},
 			RolesClaim:     "roles",
 			AdminRole:      "Gateway.Admin",
-			UserRole:       "Gateway.User",
+			GroupsClaim:    "groups",
 		},
 		Cache: Cache{
 			TTL:            30 * time.Second,
@@ -182,9 +184,6 @@ func (c Config) validate() error {
 	}
 	if len(c.Auth.ClientIDClaims) == 0 {
 		errs = append(errs, errors.New("ACCESS_AUTH_CLIENT_ID_CLAIMS needs at least one claim"))
-	}
-	if c.Auth.AdminRole == c.Auth.UserRole {
-		errs = append(errs, errors.New("ACCESS_AUTH_ADMIN_ROLE and ACCESS_AUTH_USER_ROLE must differ"))
 	}
 	if c.Cache.TTL <= 0 {
 		errs = append(errs, errors.New("ACCESS_CACHE_TTL must be positive"))

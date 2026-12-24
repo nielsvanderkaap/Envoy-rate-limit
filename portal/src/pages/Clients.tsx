@@ -34,7 +34,7 @@ export function Clients() {
               <tr>
                 <th>Name</th>
                 <th>Client id</th>
-                <th>Self-service API keys</th>
+                <th>Self-service group</th>
                 <th>Created</th>
               </tr>
             </thead>
@@ -47,7 +47,7 @@ export function Clients() {
                   <td>
                     <code>{c.id}</code>
                   </td>
-                  <td>{c.self_service ? <Badge kind="ok">allowed</Badge> : <Badge kind="off">no</Badge>}</td>
+                  <td>{c.self_service_group ? <code>{c.self_service_group}</code> : <Badge kind="off">none</Badge>}</td>
                   <td>{fmtDate(c.created_at)}</td>
                 </tr>
               ))}
@@ -76,13 +76,13 @@ export function ClientDialog({
   onSave,
   onClose,
 }: {
-  existing?: { id: string; name: string; self_service: boolean }
-  onSave: (id: string, c: { name: string; self_service: boolean }) => Promise<void>
+  existing?: { id: string; name: string; self_service_group: string | null }
+  onSave: (id: string, c: { name: string; self_service_group: string | null }) => Promise<void>
   onClose: () => void
 }) {
   const [id, setId] = useState(existing?.id ?? '')
   const [name, setName] = useState(existing?.name ?? '')
-  const [selfService, setSelfService] = useState(existing?.self_service ?? false)
+  const [group, setGroup] = useState(existing?.self_service_group ?? '')
 
   return (
     <FormDialog
@@ -95,7 +95,9 @@ export function ClientDialog({
         if (bad) throw new Error(bad)
         const n = name.trim()
         if (n === '' || n.length > 200) throw new Error('Name is required (at most 200 characters).')
-        await onSave(clientId, { name: n, self_service: selfService })
+        const g = group.trim()
+        if (/\s/.test(g)) throw new Error('The self-service group has no spaces.')
+        await onSave(clientId, { name: n, self_service_group: g === '' ? null : g })
       }}
     >
       {!existing && (
@@ -108,9 +110,19 @@ export function ClientDialog({
         Name
         <input value={name} onChange={(e) => setName(e.target.value)} required maxLength={200} autoComplete="off" />
       </label>
-      <label className="inline">
-        <input type="checkbox" checked={selfService} onChange={(e) => setSelfService(e.target.checked)} /> Users with the user role may manage
-        their own API keys
+      <label>
+        Self-service group
+        <input
+          value={group}
+          onChange={(e) => setGroup(e.target.value)}
+          maxLength={200}
+          autoComplete="off"
+          spellCheck={false}
+          placeholder="Entra group object ID"
+        />
+        <span className="muted small">
+          Members of this group, also through nested groups, may manage their own API keys. Leave it empty for no self-service.
+        </span>
       </label>
     </FormDialog>
   )
