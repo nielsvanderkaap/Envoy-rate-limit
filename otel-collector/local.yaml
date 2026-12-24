@@ -1,0 +1,20 @@
+# Local testing: receives Envoy's access logs over OTLP/HTTP and prints every
+# record with all attributes to the collector's stdout:
+#   docker compose -p llmgw logs -f otel-collector
+# Run with access-log.yaml as a second --config (see docker-compose.yaml).
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+exporters:
+  debug:
+    verbosity: detailed
+
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [transform/access_log]
+      exporters: [debug]

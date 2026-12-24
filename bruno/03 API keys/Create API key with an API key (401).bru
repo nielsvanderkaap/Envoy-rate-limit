@@ -1,0 +1,27 @@
+meta {
+  name: Create API key with an API key (401)
+  type: http
+  seq: 4
+}
+
+post {
+  url: {{gatewayUrl}}/v1/admin/clients/{{clientId}}/api-keys
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{apiKey}}
+}
+
+body:json {
+  {
+    "name": "not allowed"
+  }
+}
+
+tests {
+  test("status 401", function () {
+    expect(res.status).to.equal(401);
+  });
+}

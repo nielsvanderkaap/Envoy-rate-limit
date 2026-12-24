@@ -1,0 +1,32 @@
+meta {
+  name: Bearer that is not a JWT (401)
+  type: http
+  seq: 2
+}
+
+post {
+  url: {{gatewayUrl}}/v1/chat/completions
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: nonsense
+}
+
+body:json {
+  {
+    "model": "{{model}}",
+    "stream": true
+  }
+}
+
+tests {
+  test("status 401", function () {
+    expect(res.status).to.equal(401);
+  });
+}
+
+docs {
+  Rejected by Envoy's jwt_authn filter, before ext_authz.
+}

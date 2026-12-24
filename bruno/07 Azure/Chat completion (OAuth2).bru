@@ -1,0 +1,41 @@
+meta {
+  name: Chat completion (OAuth2)
+  type: http
+  seq: 2
+}
+
+post {
+  url: {{gatewayUrl}}/v1/{{provider}}/{{model}}/chat/completions
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{azureToken}}
+}
+
+body:json {
+  {
+    "model": "{{model}}",
+    "stream": true,
+    "stream_options": { "include_usage": true },
+    "messages": [{ "role": "user", "content": "Say hello in one word." }]
+  }
+}
+
+tests {
+  test("status 200, streamed", function () {
+    expect(res.status).to.equal(200);
+    expect(res.headers["content-type"]).to.include("text/event-stream");
+  });
+
+  test("usage in the last SSE event", function () {
+    expect(res.body).to.include('"total_tokens"');
+  });
+}
+
+docs {
+  Streamed chat completion on `/v1/{{provider}}/{{model}}/`, which goes to that model's
+  Foundry resource. `stream_options.include_usage` makes Foundry send the usage that the
+  gateway charges against the token budget.
+}

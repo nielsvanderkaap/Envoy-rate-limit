@@ -1,0 +1,49 @@
+#!/bin/sh
+# Checks the portal's settings and derives what the nginx templates need. Sourced by
+# the nginx image's entrypoint, after 15-local-resolvers.envsh and before the
+# templates are rendered; a bad setting stops the container.
+#
+#   PORTAL_OIDC_AUTHORITY      OpenID Connect issuer URL (https; http only for localhost)
+#   PORTAL_OIDC_CLIENT_ID      the portal's client ID at the identity provider
+#   PORTAL_OIDC_SCOPE          e.g. "openid profile <gateway app id>/Gateway.Access"
+#   PORTAL_API_UPSTREAM        the gateway (Envoy): http(s)://host[:port], no path
+#   PORTAL_CSP_CONNECT_EXTRA   optional: more origins the browser may call, space-separated,
+#                              when the IdP's token endpoint is on another origin
+
+portal_fail() {
+    echo "portal: $*" >&2
+    exit 1
+}
+
+# The values go into nginx strings and JSON: no quotes, backslashes, $, braces or
+# control characters.
+portal_check() { # name value
+    [ -n "$2" ] || portal_fail "$1 is required"
+    printf '%s' "$2" | grep -Eq '^[A-Za-z0-9 ._~:/?#@!&()*+,;=%-]+$' ||
+        portal_fail "$1 contains a character that isn't allowed"
+}
+
+portal_check PORTAL_OIDC_AUTHORITY "${PORTAL_OIDC_AUTHORITY:-}"
+portal_check PORTAL_OIDC_CLIENT_ID "${PORTAL_OIDC_CLIENT_ID:-}"
+portal_check PORTAL_OIDC_SCOPE "${PORTAL_OIDC_SCOPE:-}"
+portal_check PORTAL_API_UPSTREAM "${PORTAL_API_UPSTREAM:-}"
+
+PORTAL_OIDC_ORIGIN=$(printf '%s' "$PORTAL_OIDC_AUTHORITY" |
+    sed -nE 's#^(https://[A-Za-z0-9.-]+(:[0-9]+)?|http://(localhost|127\.0\.0\.1)(:[0-9]+)?)([/?].*)?$#\1#p')
+[ -n "$PORTAL_OIDC_ORIGIN" ] ||
+    portal_fail "PORTAL_OIDC_AUTHORITY must be an https URL (http only for localhost)"
+
+printf '%s' "$PORTAL_API_UPSTREAM" | grep -Eq '^https?://[A-Za-z0-9.-]+(:[0-9]+)?$' ||
+    portal_fail "PORTAL_API_UPSTREAM must be http(s)://host[:port], without a path"
+
+PORTAL_CSP_CONNECT_SRC="$PORTAL_OIDC_ORIGIN"
+for origin in ${PORTAL_CSP_CONNECT_EXTRA:-}; do
+    printf '%s' "$origin" | grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]+)?$' ||
+        portal_fail "PORTAL_CSP_CONNECT_EXTRA: $origin is not an https origin"
+    PORTAL_CSP_CONNECT_SRC="$PORTAL_CSP_CONNECT_SRC $origin"
+done
+
+[ -n "${NGINX_LOCAL_RESOLVERS:-}" ] || portal_fail "no DNS resolver in /etc/resolv.conf"
+
+export PORTAL_OIDC_ORIGIN PORTAL_CSP_CONNECT_SRC
+echo "portal: identity provider $PORTAL_OIDC_ORIGIN, client $PORTAL_OIDC_CLIENT_ID, gateway $PORTAL_API_UPSTREAM"

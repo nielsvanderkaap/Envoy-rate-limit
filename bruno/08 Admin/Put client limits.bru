@@ -1,0 +1,35 @@
+meta {
+  name: Put client limits
+  type: http
+  seq: 5
+}
+
+put {
+  url: {{gatewayUrl}}/v1/admin/clients/{{clientId}}/limits/bruno-model
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{adminToken}}
+}
+
+body:json {
+  {
+    "bucket_tokens": 100000,
+    "client_tokens": 1000000
+  }
+}
+
+tests {
+  test("status 200", function () {
+    expect(res.status).to.equal(200);
+    expect(res.body.client_tokens).to.equal(1000000);
+  });
+}
+
+docs {
+  Replaces chat-app's token budgets for `bruno-model`: 100,000 tokens a month per
+  bucket (each user's, and chat-app's own), and 1,000,000 tokens a month for all of
+  chat-app's buckets together.
+}

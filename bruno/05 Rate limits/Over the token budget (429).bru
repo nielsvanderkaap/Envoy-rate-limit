@@ -1,0 +1,45 @@
+meta {
+  name: Over the token budget (429)
+  type: http
+  seq: 3
+}
+
+post {
+  url: {{gatewayUrl}}/v1/chat/completions
+  body: json
+  auth: bearer
+}
+
+headers {
+  x-fake-tokens: 1
+}
+
+auth:bearer {
+  token: {{rateLimitToken}}
+}
+
+body:json {
+  {
+    "model": "gpt-4o",
+    "stream": true
+  }
+}
+
+script:pre-request {
+  // The tokens are charged when the previous stream completes.
+  await bru.sleep(500);
+}
+
+tests {
+  test("status 429", function () {
+    expect(res.status).to.equal(429);
+  });
+
+  test("nothing left, reset at the start of next month", function () {
+    expect(res.headers["x-ratelimit-remaining"]).to.equal("0");
+    const now = new Date();
+    const nextMonth = Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1);
+    const want = Math.round((nextMonth - now.getTime()) / 1000);
+    expect(Math.abs(Number(res.headers["x-ratelimit-reset"]) - want)).to.be.below(10);
+  });
+}

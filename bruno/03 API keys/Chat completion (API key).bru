@@ -1,0 +1,48 @@
+meta {
+  name: Chat completion (API key)
+  type: http
+  seq: 3
+}
+
+post {
+  url: {{gatewayUrl}}/v1/chat/completions
+  body: json
+  auth: bearer
+}
+
+headers {
+  x-fake-tokens: 30
+}
+
+auth:bearer {
+  token: {{apiKey}}
+}
+
+body:json {
+  {
+    "model": "{{model}}",
+    "stream": true,
+    "messages": [{ "role": "user", "content": "Hello" }]
+  }
+}
+
+tests {
+  test("status 200", function () {
+    expect(res.status).to.equal(200);
+    expect(res.body).to.include('"total_tokens":30');
+  });
+  
+  test("same bucket as the user, key not passed on", function () {
+    // The bucket id llm-access derives for a user (store.BucketID).
+    const CryptoJS = require("crypto-js");
+    const client = bru.getEnvVar("clientId"), user = bru.getEnvVar("user");
+    const bucket = CryptoJS.SHA256("user:" + client.length + ":" + client + ":" + user).toString().slice(0, 32);
+    expect(res.headers["x-backend-saw-bucket"]).to.equal(bucket);
+    expect(res.headers["x-backend-saw-authorization"]).to.equal("false");
+  });
+}
+
+docs {
+  API keys are only accepted as `Authorization: Bearer GW_...`. The call counts against
+  the bucket of the user the key belongs to (the same as their OAuth2 calls), and is logged with `api_key.id`.
+}

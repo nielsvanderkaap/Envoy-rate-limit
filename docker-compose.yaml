@@ -3,68 +3,86 @@ services:
   postgres:
     image: postgres:17-alpine
     environment:
-      POSTGRES_USER: gateway
-      POSTGRES_PASSWORD: gateway       # local testing only
-      POSTGRES_DB: gateway
+      POSTGRES_USER: access
+      POSTGRES_PASSWORD: access        # local testing only
+      POSTGRES_DB: access
     volumes:
-      - ./gateway-service/migrations/001_schema.sql:/docker-entrypoint-initdb.d/001_schema.sql:ro
-      - ./gateway-service/testing/seed.sql:/docker-entrypoint-initdb.d/900_seed.sql:ro
+      - ./llm-access/migrations/001_schema.sql:/docker-entrypoint-initdb.d/001_schema.sql:ro
+      - ./llm-access/testing/seed.sql:/docker-entrypoint-initdb.d/900_seed.sql:ro
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "gateway"]
+      test: ["CMD", "pg_isready", "-U", "access"]
       interval: 1s
       retries: 30
 
-  gateway:
-    image: llm-gateway:dev
-    build: ./gateway-service
+  llm-access:
+    image: llm-access:dev
+    build: ./llm-access
     pull_policy: build
-    environment:                       # all settings: gateway-service/.env.example
-      GATEWAY_DATABASE_URL: postgres://gateway:gateway@postgres:5432/gateway
-      GATEWAY_DATABASE_MAX_CONNS: "5"
-      GATEWAY_CACHE_TTL: 2s            # short, so revocation shows up quickly in tests
+    environment:                       # all settings: llm-access/.env.example
+      ACCESS_DATABASE_URL: postgres://access:access@postgres:5432/access
+      ACCESS_DATABASE_MAX_CONNS: "5"
+      ACCESS_CACHE_TTL: 2s             # short, so revocation shows up quickly in tests
     depends_on:
       postgres: { condition: service_healthy }
 
   redis:
     image: redis:7-alpine
 
-  # Stock Envoy rate limit server: counts in Redis, limits come from Envoy as overrides.
-  ratelimit:
-    image: envoyproxy/ratelimit:master # pin a commit tag (e.g. envoyproxy/ratelimit:<sha>) in production
-    command: /bin/ratelimit
-    environment:
-      LOG_LEVEL: warn
-      USE_STATSD: "false"
-      REDIS_SOCKET_TYPE: tcp
-      REDIS_URL: redis:6379
-      RUNTIME_ROOT: /data
-      RUNTIME_SUBDIRECTORY: ratelimit
-      RUNTIME_WATCH_ROOT: "false"
-      # MONTH = calendar month (resets on the 1st, 00:00 UTC). Without it MONTH is a
-      # rolling 30-day window aligned to the Unix epoch.
-      USE_CALENDAR_MONTH_RATE_LIMIT: "true"
-    volumes:
-      - ./ratelimit/config:/data/ratelimit/config:ro
-    depends_on: [redis]
-
   fake-idp:
-    image: llm-gateway:dev
+    image: llm-access:dev
     pull_policy: never
     entrypoint: ["/usr/local/bin/fake-idp"]
+    environment:                       # the portal's sign-in (OpenID Connect)
+      FAKE_IDP_PUBLIC_URL: http://localhost:9000
+      FAKE_IDP_REDIRECT_URIS: http://localhost:3000/callback,http://localhost:3000/signed-out,http://localhost:5173/callback,http://localhost:5173/signed-out
     ports: ["9000:9000"]
-    depends_on: [gateway]              # makes sure the image is built first
+    depends_on: [llm-access]           # makes sure the image is built first
 
   fake-llm:
-    image: llm-gateway:dev
+    image: llm-access:dev
     pull_policy: never
     entrypoint: ["/usr/local/bin/fake-llm"]
-    depends_on: [gateway]
+    depends_on: [llm-access]
 
+  # Receives Envoy's access logs (OTLP/HTTP, port 4318) and prints them. Production uses
+  # otel-collector/azure.yaml, which sends them to Azure Log Analytics.
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.167.0
+    command: ["--config=/etc/otelcol/access-log.yaml", "--config=/etc/otelcol/local.yaml"]
+    volumes:
+      - ./otel-collector/access-log.yaml:/etc/otelcol/access-log.yaml:ro
+      - ./otel-collector/local.yaml:/etc/otelcol/local.yaml:ro
+
+  # Envoy plus the stock Envoy rate limit server (envoyproxy/ratelimit), which counts
+  # in Redis and gets its limits from Envoy as overrides. See envoy/Dockerfile.
   envoy:
-    image: envoyproxy/envoy:dev
+    image: llm-envoy:dev
+    build: ./envoy
+    pull_policy: build
+    environment:
+      REDIS_URL: redis:6379            # rate limit server; other settings: envoy/Dockerfile
+      LOG_LEVEL: warn                  # rate limit server
     volumes:
       - ./envoy/envoy.yaml:/etc/envoy/envoy.yaml:ro
     ports:
       - "10000:10000"
       - "9901:9901"
-    depends_on: [gateway, ratelimit, fake-idp, fake-llm]
+    depends_on: [llm-access, redis, fake-idp, fake-llm, otel-collector]
+
+  # The portal (http://localhost:3000): React app in nginx, which proxies the management
+  # API to Envoy. Signs in at the fake IdP as client gateway-portal. See portal/README.md.
+  portal:
+    image: llm-portal:dev
+    build: ./portal
+    pull_policy: build
+    environment:
+      PORTAL_OIDC_AUTHORITY: http://localhost:9000           # as the browser reaches it
+      PORTAL_OIDC_CLIENT_ID: gateway-portal
+      PORTAL_OIDC_SCOPE: openid profile Gateway.Access
+      PORTAL_API_UPSTREAM: http://envoy:10000
+    ports: ["3000:8080"]
+    read_only: true                    # writable: only the rendered config and nginx's temp files
+    tmpfs: ["/tmp:uid=101,gid=101", "/etc/nginx/conf.d:uid=101,gid=101"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on: [envoy]

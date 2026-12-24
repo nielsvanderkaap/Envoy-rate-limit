@@ -1,0 +1,69 @@
+meta {
+  name: Chat completion (OAuth2)
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{gatewayUrl}}/v1/chat/completions
+  body: json
+  auth: oauth2
+}
+
+headers {
+  x-fake-tokens: 50
+}
+
+auth:oauth2 {
+  grant_type: authorization_code
+  callback_url: 
+  authorization_url: {{authenticationEndpoint}}
+  access_token_url: {{tokenEndpoint}}
+  refresh_token_url: 
+  client_id: {{clientId}}
+  client_secret: {{clientSecret}}
+  scope: {{scope}}
+  state: 
+  pkce: true
+  credentials_placement: body
+  credentials_id: credentials
+  token_source: access_token
+  token_placement: header
+  token_header_prefix: Bearer
+  auto_fetch_token: true
+  auto_refresh_token: false
+}
+
+body:json {
+  {
+    "model": "{{model}}",
+    "stream": true,
+    "messages": [{ "role": "user", "content": "Hello" }]
+  }
+}
+
+tests {
+  test("status 200, streamed", function () {
+    expect(res.status).to.equal(200);
+    expect(res.headers["content-type"]).to.include("text/event-stream");
+  });
+  
+  test("usage in the last SSE event", function () {
+    expect(res.body).to.include('"total_tokens":50');
+  });
+  
+  test("the backend gets no credentials, only the gateway headers", function () {
+    expect(res.headers["x-backend-saw-authorization"]).to.equal("false");
+    expect(res.headers["x-backend-saw-bucket"]).to.match(/^[0-9a-f]{32}$/);
+  });
+  
+  test("rate limit headers", function () {
+    expect(res.headers).to.have.property("x-ratelimit-limit");
+    expect(res.headers).to.have.property("x-ratelimit-remaining");
+  });
+}
+
+docs {
+  Streamed chat completion as alice. The fake backend echoes what it received in
+  `x-backend-saw-*` headers. Uses 50 tokens of alice's budget.
+}

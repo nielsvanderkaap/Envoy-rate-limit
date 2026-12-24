@@ -1,0 +1,30 @@
+meta {
+  name: Get token (new user)
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{idpUrl}}/token?client_id={{clientId}}&oid={{rateLimitUser}}
+  body: none
+  auth: none
+}
+
+params:query {
+  client_id: {{clientId}}
+  oid: {{rateLimitUser}}
+}
+
+script:pre-request {
+  bru.setVar("rateLimitUser", "bruno-" + Date.now());
+}
+
+script:post-response {
+  bru.setVar("rateLimitToken", res.body.access_token);
+}
+
+tests {
+  test("status 200", function () {
+    expect(res.status).to.equal(200);
+  });
+}

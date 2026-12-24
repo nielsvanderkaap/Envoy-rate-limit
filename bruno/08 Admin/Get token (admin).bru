@@ -1,0 +1,33 @@
+meta {
+  name: Get token (admin)
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{idpUrl}}/token?client_id=admin-portal&oid=bruno-admin&roles=Gateway.Admin
+  body: none
+  auth: none
+}
+
+params:query {
+  client_id: admin-portal
+  oid: bruno-admin
+  roles: Gateway.Admin
+}
+
+script:post-response {
+  bru.setVar("adminToken", res.body.access_token);
+}
+
+tests {
+  test("returns an access token", function () {
+    expect(res.status).to.equal(200);
+    expect(res.body.access_token).to.be.a("string").and.not.be.empty;
+  });
+}
+
+docs {
+  An administrator's token. Its client (`admin-portal`) isn't registered: the admin
+  API only needs the `Gateway.Admin` role. Stored as `adminToken`.
+}

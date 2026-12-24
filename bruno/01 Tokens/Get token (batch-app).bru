@@ -1,0 +1,31 @@
+meta {
+  name: Get token (batch-app)
+  type: http
+  seq: 2
+}
+
+get {
+  url: {{idpUrl}}/token?client_id=batch-app&oid=svc-1
+  body: none
+  auth: none
+}
+
+params:query {
+  client_id: batch-app
+  oid: svc-1
+}
+
+script:post-response {
+  bru.setVar("batchToken", res.body.access_token);
+}
+
+tests {
+  test("returns an access token", function () {
+    expect(res.status).to.equal(200);
+    expect(res.body.access_token).to.be.a("string").and.not.be.empty;
+  });
+}
+
+docs {
+  Access token for batch-app, which may only use gpt-4o-mini. Stored as `batchToken`.
+}

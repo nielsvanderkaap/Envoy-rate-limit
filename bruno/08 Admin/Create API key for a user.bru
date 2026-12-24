@@ -1,0 +1,43 @@
+meta {
+  name: Create API key for a user
+  type: http
+  seq: 7
+}
+
+post {
+  url: {{gatewayUrl}}/v1/admin/clients/{{clientId}}/api-keys
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{adminToken}}
+}
+
+body:json {
+  {
+    "name": "bruno (by admin)",
+    "oid": "bruno-user",
+    "expires_in_days": 1
+  }
+}
+
+script:post-response {
+  if (res.status === 201) {
+    bru.setVar("adminKeyId", res.body.id);
+  }
+}
+
+tests {
+  test("status 201, for bruno-user", function () {
+    expect(res.status).to.equal(201);
+    expect(res.body.key).to.match(/^GW_/);
+    expect(res.body.oid).to.equal("bruno-user");
+    expect(res.body.created_by).to.equal("bruno-admin");
+  });
+}
+
+docs {
+  A key for user `bruno-user` of chat-app: it counts against their bucket. Leave out
+  `oid` for a key of the client application itself (its `client` bucket).
+}

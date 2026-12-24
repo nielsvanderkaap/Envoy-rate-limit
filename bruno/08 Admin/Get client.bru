@@ -1,0 +1,24 @@
+meta {
+  name: Get client
+  type: http
+  seq: 6
+}
+
+get {
+  url: {{gatewayUrl}}/v1/admin/clients/{{clientId}}
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{adminToken}}
+}
+
+tests {
+  test("shows the self-service group and the bruno-model limits", function () {
+    expect(res.status).to.equal(200);
+    expect(res.body.self_service_group).to.equal("chat-app-key-users");
+    const models = res.body.limits.map(function (l) { return l.model; });
+    expect(models).to.include("bruno-model");
+  });
+}

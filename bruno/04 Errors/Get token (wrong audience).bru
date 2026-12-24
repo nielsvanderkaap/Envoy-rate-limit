@@ -1,0 +1,27 @@
+meta {
+  name: Get token (wrong audience)
+  type: http
+  seq: 3
+}
+
+get {
+  url: {{idpUrl}}/token?client_id={{clientId}}&oid={{user}}&aud=other
+  body: none
+  auth: none
+}
+
+params:query {
+  client_id: {{clientId}}
+  oid: {{user}}
+  aud: other
+}
+
+script:post-response {
+  bru.setVar("wrongAudienceToken", res.body.access_token);
+}
+
+tests {
+  test("status 200", function () {
+    expect(res.status).to.equal(200);
+  });
+}

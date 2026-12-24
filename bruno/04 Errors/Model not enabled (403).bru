@@ -1,0 +1,33 @@
+meta {
+  name: Model not enabled (403)
+  type: http
+  seq: 9
+}
+
+post {
+  url: {{gatewayUrl}}/v1/chat/completions
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{batchToken}}
+}
+
+body:json {
+  {
+    "model": "gpt-4o",
+    "stream": true
+  }
+}
+
+tests {
+  test("status 403", function () {
+    expect(res.status).to.equal(403);
+    expect(res.body.error.type).to.equal("permission_error");
+  });
+}
+
+docs {
+  batch-app may only use gpt-4o-mini.
+}

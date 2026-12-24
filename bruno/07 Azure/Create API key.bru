@@ -1,0 +1,40 @@
+meta {
+  name: Create API key
+  type: http
+  seq: 3
+}
+
+post {
+  url: {{gatewayUrl}}/v1/admin/clients/{{clientId}}/api-keys
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{azureToken}}
+}
+
+body:json {
+  {
+    "name": "bruno-azure",
+    "expires_in_days": 1
+  }
+}
+
+script:post-response {
+  if (res.status === 201) {
+    bru.setVar("azureApiKey", res.body.key);
+    bru.setVar("azureApiKeyId", res.body.id);
+  }
+}
+
+tests {
+  test("status 201, key starts with GW_", function () {
+    expect(res.status).to.equal(201);
+    expect(res.body.key).to.match(/^GW_/);
+  });
+}
+
+docs {
+  Stored as `azureApiKey` and `azureApiKeyId`; revoked by the last request.
+}

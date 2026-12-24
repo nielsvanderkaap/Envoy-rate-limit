@@ -1,0 +1,33 @@
+meta {
+  name: Use the token budget
+  type: http
+  seq: 2
+}
+
+post {
+  url: {{gatewayUrl}}/v1/chat/completions
+  body: json
+  auth: bearer
+}
+
+headers {
+  x-fake-tokens: 1001
+}
+
+auth:bearer {
+  token: {{rateLimitToken}}
+}
+
+body:json {
+  {
+    "model": "gpt-4o",
+    "stream": true
+  }
+}
+
+tests {
+  test("status 200", function () {
+    expect(res.status).to.equal(200);
+    expect(res.body).to.include('"total_tokens":1001');
+  });
+}

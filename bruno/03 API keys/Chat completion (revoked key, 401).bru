@@ -1,0 +1,34 @@
+meta {
+  name: Chat completion (revoked key, 401)
+  type: http
+  seq: 6
+}
+
+post {
+  url: {{gatewayUrl}}/v1/chat/completions
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{apiKey}}
+}
+
+body:json {
+  {
+    "model": "{{model}}",
+    "stream": true
+  }
+}
+
+script:pre-request {
+  // llm-access caches key lookups for ACCESS_CACHE_TTL (2s in the test stack).
+  await bru.sleep(2500);
+}
+
+tests {
+  test("status 401", function () {
+    expect(res.status).to.equal(401);
+    expect(res.body.error.type).to.equal("authentication_error");
+  });
+}

@@ -1,0 +1,31 @@
+meta {
+  name: List API keys of the user
+  type: http
+  seq: 8
+}
+
+get {
+  url: {{gatewayUrl}}/v1/admin/clients/{{clientId}}/api-keys?oid=bruno-user
+  body: none
+  auth: bearer
+}
+
+params:query {
+  oid: bruno-user
+}
+
+auth:bearer {
+  token: {{adminToken}}
+}
+
+tests {
+  test("lists the new key", function () {
+    expect(res.status).to.equal(200);
+    const ids = res.body.data.map(function (k) { return k.id; });
+    expect(ids).to.include(bru.getVar("adminKeyId"));
+  });
+}
+
+docs {
+  `?type=client` lists only the client application's own keys; without filters, all.
+}
